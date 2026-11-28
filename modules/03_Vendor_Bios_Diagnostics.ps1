@@ -1,16 +1,8 @@
 # ==============================================================================
 # Module 03: System Vendor Identification, Multi-Signal BIOS Cross-Verification
-#            & Contextual Pre-SID Action Guidance Engine
+#            & Boot Menu Capability Detection
 # ==============================================================================
 
-# Map Asan Hospital fleet asset codes & SMBIOS models across the full IT asset database:
-# - Samsung: S3/S4/S5 (Legacy i5-650/i5-2300), S8 (DB400T8A i5-8500), S9 (DB400T9A i5-8500/i5-9500), NS (Notebook)
-# - HP: H3 (2013 Compaq Pro 6300 i5-3470 OR 2024+ reused Elite Tower G9 i5-13500), H4/HS (ProDesk 600 G1 i5-4570/4590),
-#       H6/HD (ProDesk/EliteDesk G2 i5-6500), H8 (ProDesk 600 G3 i5-7500/6500), H9/HA/HB/HC/HE (Z/Elite/Pro),
-#       H1 (EliteDesk 800 G8 i5-11500), H2 (2023 G8/G9 i5-11500/12500 & 2024-2025 Elite Tower 800 G9 i5-13500), NH (Notebook)
-#       Note: H0 (2019 i7-6700K) & H7 (2026 mixed re-tagged Samsung/Dell/HP) never force HP vendor if SMBIOS says otherwise!
-# - Dell: D1 (OptiPlex 3070/5070/7070 i5-9500), D8 (2026 OptiPlex 7010/7020 / Dell Pro Tower), DP (Precision), D4/D7, DC, ND
-# - LG: L6/L7/NL | Lenovo/Tablet: N2/N3/N4/NA/NE/TB/T1/T2/TX/TP
 function Resolve-HospitalModelProfile([string]$vendor, [string]$hintVendor, [string]$modelName, [string]$cpuName, [string]$compName) {
  $assetCode = ""
  $assetYear = -1
@@ -21,7 +13,6 @@ function Resolve-HospitalModelProfile([string]$vendor, [string]$hintVendor, [str
  }
  $effVendor = if ($vendor -ne "Standard") { $vendor } elseif ($hintVendor -ne "Standard") { $hintVendor } else { "" }
  if (-not $effVendor -and $assetCode) {
-  # Only infer OEM vendor from unambiguous fleet codes (exclude mixed/re-tagged codes like H0, H7, J1, M1, GB)
   if ($assetCode -in @("S3","S4","S5","S8","S9","NS")) { $effVendor = "Samsung" }
   elseif ($assetCode -in @("H1","H2","H4","HS","H6","HD","H8","H9","HB","HC","HE","NH")) { $effVendor = "HP" }
   elseif ($assetCode -eq "H3" -and ($assetYear -le 0 -or $assetYear -le 2015 -or $assetYear -ge 2023)) { $effVendor = "HP" }
@@ -139,7 +130,6 @@ function Get-SystemInfo {
   }
  }
 
- # Identify OEM vendor with priority on ComputerSystem -> Registry -> ComputerSystemProduct -> BaseBoard -> BIOS
  $vendor = "Standard"
  foreach ($src in @($csMan, $regSysMan, $cspVen, $bbMan, $biosMan, $modelName)) {
   if (-not $src) { continue }
@@ -205,29 +195,9 @@ function Get-SystemInfo {
   default    { U "BIOS F2 \uB610\uB294 Del \u00B7 \uBD80\uD305 \uBA54\uB274 \uB2E8\uCD95\uD0A4" }
  }
 
- $osSummary = "Windows"
- try {
-  $osObj = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
-  $cap = ([string]$osObj.Caption -replace "^Microsoft\s+", "").Trim()
-  $dv = ""
-  try {
-   $dv = [string](Get-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion" -Name "DisplayVersion" -ErrorAction Stop).DisplayVersion
-  } catch {}
-  if ($cap) {
-   $osSummary = if ($dv) { $cap + " " + $dv } else { $cap }
-  }
- } catch {}
-
- $displayVendor = if ($vendor -ne "Standard") {
-  if ($modelName -match ("^(?i)" + [regex]::Escape($vendor) + "\b")) { "" } else { $vendor }
- } elseif ($hintVendor -ne "Standard") {
-  if ($modelName -match ("^(?i)" + [regex]::Escape($hintVendor) + "\b")) { "" } else { $hintVendor }
- } else { "" }
-
  return [PSCustomObject]@{
   Vendor = $vendor
   HintVendor = $hintVendor
-  DisplayVendor = $displayVendor
   ModelName = $modelName
   AssetCode = $hospProf.AssetCode
   GenFamily = $hospProf.GenFamily
@@ -236,27 +206,45 @@ function Get-SystemInfo {
   BiosVersion = [string]$bios.SMBIOSBIOSVersion
   BiosHint = $vendorBiosHint
   BiosGuideShort = $biosGuideShort
-  OsSummary = $osSummary
  }
 }
 
-# Cross-verify UEFI vs Legacy boot mode using 3 independent sources:
-# 1) bcdedit /enum {current} (winload.efi vs winload.exe)
-# 2) Registry (PEFirmwareType in WinPE + SecureBoot\State key existence on UEFI Windows)
-# 3) OS Boot Disk PartitionStyle (GPT = UEFI, MBR = Legacy; Windows strictly enforces this)
+# Cross-verify UEFI vs Legacy boot mode AND WinRE Advanced Boot Menu availability
 function Get-BootModeDiagnostics {
  $bcdSignal = "Unknown"
  $regSignal = "Unknown"
  $diskSignal = "Unknown"
+ $hasRecoverySeq = $false
+ $recoveryDisabled = $false
  $signals = New-Object System.Collections.ArrayList
 
  $res = Invoke-NativeOem "bcdedit.exe" "/enum {current}"
  foreach ($line in $res.Lines) {
   $s = [string]$line
-  if ($s -match "winload\.efi") { $bcdSignal = "UEFI"; break }
-  if ($s -match "winload\.exe") { $bcdSignal = "Legacy"; break }
+  $t = $s.Trim()
+  if ($bcdSignal -eq "Unknown") {
+   if ($s -match "winload\.efi") { $bcdSignal = "UEFI" }
+   elseif ($s -match "winload\.exe") { $bcdSignal = "Legacy" }
+  }
+  if ($t -match "(?i)^recoverysequence\s+\{[0-9a-fA-F-]{36}\}") {
+   $hasRecoverySeq = $true
+  }
+  if ($t -match ("(?i)^recoveryenabled\s+(No|" + (U "\uC544\uB2C8\uC624|\uC544\uB2C8\uC694") + ")\b")) {
+   $recoveryDisabled = $true
+  }
  }
  [void]$signals.Add(("bcdedit /enum {current} = " + $bcdSignal))
+
+ $reagentExists = $false
+ $reagentDisabled = $false
+ try {
+  $reXmlPath = Join-Path $env:SystemRoot "System32\Recovery\ReAgent.xml"
+  if (Test-Path -LiteralPath $reXmlPath) {
+   $reagentExists = $true
+   $reTxt = [System.IO.File]::ReadAllText($reXmlPath)
+   if ($reTxt -match '<InstallState\s+state="0"\s*/>') { $reagentDisabled = $true }
+  }
+ } catch {}
 
  $regSource = "none"
  try {
@@ -313,13 +301,23 @@ function Get-BootModeDiagnostics {
   $confidence = if ($legacyCount -ge 2) { "CrossConfirmed" } else { "SingleSource" }
  }
 
+ $isUefi = ($mode -eq "UEFI")
+ $bcdCurrentReadOk = ($res.ExitCode -eq 0)
+ $winReReady = if ($bcdCurrentReadOk) {
+  $hasRecoverySeq -and (-not $recoveryDisabled) -and (-not $reagentDisabled)
+ } else {
+  $reagentExists -and (-not $reagentDisabled)
+ }
+ $canWinReBootMenu = $isUefi -and $winReReady
+
  return [PSCustomObject]@{
-  IsUefi = ($mode -eq "UEFI")
+  IsUefi = $isUefi
   Mode = $mode
   Confidence = $confidence
   BcdSignal = $bcdSignal
   RegSignal = $regSignal
   DiskSignal = $diskSignal
+  CanBootMenu = $canWinReBootMenu
   Signals = @($signals)
  }
 }
@@ -328,7 +326,6 @@ function Test-IsUefiBoot {
  return (Get-BootModeDiagnostics).IsUefi
 }
 
-# Pure helper: Parse HP WMI BIOS settings (G1~G9+: Checked/Unchecked, Enable/Disable, Available/Hidden, EN + KO names, compound SecureBoot priority)
 function Resolve-HpBiosDiagnostics([array]$hpSettings, [array]$hpOrdered = @()) {
  $usbState = "Unknown"
  $usbDetail = ""
@@ -336,6 +333,7 @@ function Resolve-HpBiosDiagnostics([array]$hpSettings, [array]$hpOrdered = @()) 
  $fastDetail = ""
  $secWmi = "Unavailable"
  $secCompoundLocked = $false
+ $thirdPartyCaDisabled = $false
  $portWarn = $false
  $portDetail = ""
  $evidence = New-Object System.Collections.ArrayList
@@ -347,6 +345,7 @@ function Resolve-HpBiosDiagnostics([array]$hpSettings, [array]$hpOrdered = @()) 
    FastBootWarn = $false
    FastBootDetail = ""
    SecureBootWmi = "Unavailable"
+   ThirdPartyCaDisabled = $false
    PortWarn = $false
    PortDetail = ""
    Evidence = @($evidence)
@@ -364,8 +363,6 @@ function Resolve-HpBiosDiagnostics([array]$hpSettings, [array]$hpOrdered = @()) 
  $reSecSimpleName  = "^(?i)(Secure\s*Boot|" + (U "\uBCF4\uC548\s*\uBD80\uD305") + ")$"
  $reSecCompName    = "^(?i)(Configure\s+Legacy\s+Support\s+and\s+Secure\s+Boot|" + (U "\uB808\uAC70\uC2DC\s*\uC9C0\uC6D0\s*\uBC0F\s*\uBCF4\uC548\s*\uBD80\uD305\s*\uAD6C\uC131") + ")$"
  $reLegacySupName  = "^(?i)(Legacy\s*Support|" + (U "\uB808\uAC70\uC2DC\s*\uC9C0\uC6D0") + ")$"
- $reHpThirdPartyCa = "(?i)(Allow\s*Third\s*Party\s*UEFI\s*CA|Microsoft\s*UEFI\s*CA|Third-?Party\s*UEFI)"
- $reHpVmdName      = "(?i)(VMD|Configure\s+Storage\s+Controller\s+for\s+(VMD|RAID))"
 
  $primaryEnabled = New-Object System.Collections.ArrayList
  $primaryDisabled = New-Object System.Collections.ArrayList
@@ -392,7 +389,6 @@ function Resolve-HpBiosDiagnostics([array]$hpSettings, [array]$hpOrdered = @()) 
   if (-not $activeVal -or $activeVal -match "^(?i)(Not\s*Implemented|N/A)$") { continue }
   $seenKeys[$dedupKey] = $true
 
-  # 1) Primary UEFI USB Boot settings (supports Checked/Unchecked on G8/G9 + Enable/Disable on G1~G7 + KO BIOS)
   if (($name -match $rePrimaryUsbName) -and ($name -notmatch $rePrimaryExclude)) {
    [void]$evidence.Add(("HP Primary USB: " + $name + " = " + $activeVal))
    if ($activeVal -match $reOffVal) {
@@ -400,9 +396,7 @@ function Resolve-HpBiosDiagnostics([array]$hpSettings, [array]$hpOrdered = @()) 
    } elseif ($activeVal -match $reOnVal) {
     [void]$primaryEnabled.Add(($name + "=" + $activeVal))
    }
-  }
-  # 2) Global External USB Port block vs informational Legacy/Front/Rear port status (partial Front/Rear never locks out working ports!)
-  elseif ($name -match $rePortAllName) {
+  } elseif ($name -match $rePortAllName) {
    [void]$evidence.Add(("HP All USB Ports: " + $name + " = " + $activeVal))
    if ($activeVal -match $reOffVal) {
     $portWarn = $true
@@ -412,7 +406,6 @@ function Resolve-HpBiosDiagnostics([array]$hpSettings, [array]$hpOrdered = @()) 
    [void]$evidence.Add(("HP Secondary USB/Port: " + $name + " = " + $activeVal))
   }
 
-  # 3) Fast Boot (exclude Memory/SATA Fast Boot)
   if (($name -match $reFastBootName) -and ($name -notmatch "(?i)Memory|SATA")) {
    [void]$evidence.Add(("HP Fast Boot: " + $name + " = " + $activeVal))
    if ($activeVal -match $reOnVal) {
@@ -421,9 +414,6 @@ function Resolve-HpBiosDiagnostics([array]$hpSettings, [array]$hpOrdered = @()) 
    }
   }
 
-  # 4) Secure Boot WMI cross-check signal:
-  #    Both G3 compound 'Configure Legacy Support and Secure Boot' AND G1/G2 standalone 'Legacy Support = Enable'
-  #    override grayed-out standalone 'Secure Boot = Enable' (prevents false Conflict on H4/HS/H6!)
   if ($name -match $reSecCompName) {
    [void]$evidence.Add(("HP Secure Boot (Compound): " + $name + " = " + $activeVal))
    if ($activeVal -match "(?i)Secure\s*Boot\s*Disable|Legacy\s*Support\s*Enable" -or $activeVal -match (U "\uBCF4\uC548\s*\uBD80\uD305\s*(\uBE44\uD65C\uC131|\uC0AC\uC6A9\s*\uC548\s*\uD568)")) {
@@ -445,15 +435,12 @@ function Resolve-HpBiosDiagnostics([array]$hpSettings, [array]$hpOrdered = @()) 
    elseif ($activeVal -match $reOffVal -or $activeVal -match "(?i)Secure\s*Boot\s*Disable") { $secWmi = "Off" }
   }
 
-  # 5) Informational HP G8/G9/G10 Third-Party UEFI CA & Intel VMD status
-  if ($name -match $reHpThirdPartyCa) {
+  if ($name -match "(?i)(Allow\s*Third\s*Party\s*UEFI\s*CA|Microsoft\s*UEFI\s*CA|Third-?Party\s*UEFI)") {
    [void]$evidence.Add(("HP UEFI CA: " + $name + " = " + $activeVal))
-  } elseif ($name -match $reHpVmdName) {
-   [void]$evidence.Add(("HP Storage/VMD: " + $name + " = " + $activeVal))
+   if ($activeVal -match $reOffVal) { $thirdPartyCaDisabled = $true }
   }
  }
 
- # 5) Also inspect HP_BIOSOrderedList (UEFI Boot Order) for diagnostic evidence only (Rule #5: never assume USB Boot=Enabled solely from static Boot Order!)
  foreach ($ol in $hpOrdered) {
   $oName = if ($null -ne $ol.Name) { ([string]$ol.Name).Trim() } else { "" }
   $oVal = if ($null -ne $ol.Value) { ([string](@($ol.Value) -join ",")).Trim() } else { "" }
@@ -482,13 +469,13 @@ function Resolve-HpBiosDiagnostics([array]$hpSettings, [array]$hpOrdered = @()) 
   FastBootWarn = $fastWarn
   FastBootDetail = $fastDetail
   SecureBootWmi = $secWmi
+  ThirdPartyCaDisabled = $thirdPartyCaDisabled
   PortWarn = $portWarn
   PortDetail = $portDetail
   Evidence = @($evidence)
  }
 }
 
-# Helper: Type-safe Dell CurrentValue / AttributeValue -> PossibleValuesDescription lookup
 function Resolve-DellEnumValue($item) {
  $raw = ""
  if ($null -ne $item.CurrentValue) {
@@ -511,7 +498,6 @@ function Resolve-DellEnumValue($item) {
  return $raw
 }
 
-# Pure helper: Parse Dell WMI BIOS settings (OptiPlex D1 3070/5070/7070 & D8 7010/7020/Pro Tower, DCM + native biosattributes)
 function Resolve-DellBiosDiagnostics([array]$dellSettings) {
  $usbState = "Unknown"
  $usbDetail = ""
@@ -519,6 +505,7 @@ function Resolve-DellBiosDiagnostics([array]$dellSettings) {
  $fastDetail = ""
  $fastMode = ""
  $secWmi = "Unavailable"
+ $thirdPartyCaDisabled = $false
  $portWarn = $false
  $portDetail = ""
  $evidence = New-Object System.Collections.ArrayList
@@ -531,6 +518,7 @@ function Resolve-DellBiosDiagnostics([array]$dellSettings) {
    FastBootDetail = ""
    FastBootMode = ""
    SecureBootWmi = "Unavailable"
+   ThirdPartyCaDisabled = $false
    PortWarn = $false
    PortDetail = ""
    Evidence = @($evidence)
@@ -550,52 +538,41 @@ function Resolve-DellBiosDiagnostics([array]$dellSettings) {
   if (-not $val) { continue }
   $seenAttrs[$aKey] = $true
 
- # 1) Primary USB Boot settings (supports EnableUsbBootSupport, UsbBoot, ExternalUsbBoot, ExtUsbBoot; excludes Wake/PowerShare/Legacy)
- if (($name -match "(?i)^(EnableUsbBootSupport|UsbBootSupport|UsbBoot|BootUsb|ExternalUsbBoot|EnableExternalUsbBoot|ExtUsbBoot|UsbStorageBoot|UsbPortsBoot)$") -and
-     ($name -notmatch "(?i)Wake|PowerShare|Legacy")) {
-  [void]$evidence.Add(("Dell Primary USB: " + $name + " = " + $val))
-  if ($val -match "(?i)^(Disable|Disabled|Off|None|No|False|DisableUsbBoot)$|Disable") {
-   [void]$primaryDisabled.Add(($name + "=" + $val))
-  } elseif ($val -match "(?i)^(Enable|Enabled|On|All|AllEnable|Yes|True|EnableUsbBoot)$|Enable") {
-   [void]$primaryEnabled.Add(($name + "=" + $val))
+  if (($name -match "(?i)^(EnableUsbBootSupport|UsbBootSupport|UsbBoot|BootUsb|ExternalUsbBoot|EnableExternalUsbBoot|ExtUsbBoot|UsbStorageBoot|UsbPortsBoot)$") -and
+      ($name -notmatch "(?i)Wake|PowerShare|Legacy")) {
+   [void]$evidence.Add(("Dell Primary USB: " + $name + " = " + $val))
+   if ($val -match "(?i)^(Disable|Disabled|Off|None|No|False|DisableUsbBoot)$|Disable") {
+    [void]$primaryDisabled.Add(($name + "=" + $val))
+   } elseif ($val -match "(?i)^(Enable|Enabled|On|All|AllEnable|Yes|True|EnableUsbBoot)$|Enable") {
+    [void]$primaryEnabled.Add(($name + "=" + $val))
+   }
+  } elseif ($name -match "(?i)^(UsbPortsExternal|ExternalUsbPorts|ExternalUsb|UsbPorts)$") {
+   [void]$evidence.Add(("Dell USB Port: " + $name + " = " + $val))
+   if ($val -match "(?i)^(Disable|Disabled|Off|None|AllDisable|DisableAllPorts)$") {
+    $portWarn = $true
+    $portDetail = "Dell WMI: " + $name + " = " + $val
+   }
   }
- }
- # 2) External USB Port controls (OnlyBackPortsOn/FrontUsb/RearUsb is partial, not total block; only AllDisable/Disabled on global UsbPortsExternal is PortWarn)
- elseif ($name -match "(?i)^(UsbPortsExternal|ExternalUsbPorts|ExternalUsb|UsbPorts)$") {
-  [void]$evidence.Add(("Dell USB Port: " + $name + " = " + $val))
-  if ($val -match "(?i)^(Disable|Disabled|Off|None|AllDisable|DisableAllPorts)$") {
-   $portWarn = $true
-   $portDetail = "Dell WMI: " + $name + " = " + $val
+
+  if ($name -match "(?i)^Fastboot$") {
+   [void]$evidence.Add(("Dell Fastboot: " + $name + " = " + $val))
+   $fastMode = $val
+   if ($val -match "(?i)Minimal") {
+    $fastWarn = $true
+    $fastDetail = "Dell WMI: Fastboot = " + $val
+   }
   }
- } elseif ($name -match "(?i)^(FrontUsb|RearUsb|FrontUsbPorts|RearUsbPorts)$") {
-  [void]$evidence.Add(("Dell Partial USB Port: " + $name + " = " + $val))
- }
 
- # 3) Fastboot (Minimal skips USB init during POST; Auto may skip USB init on warm reboot)
- if ($name -match "(?i)^Fastboot$") {
-  [void]$evidence.Add(("Dell Fastboot: " + $name + " = " + $val))
-  $fastMode = $val
-  if ($val -match "(?i)Minimal") {
-   $fastWarn = $true
-   $fastDetail = "Dell WMI: Fastboot = " + $val
+  if ($name -match "(?i)^(SecureBoot|SecBoot|SecureBootEnable)$") {
+   [void]$evidence.Add(("Dell SecureBoot: " + $name + " = " + $val))
+   if ($val -match "(?i)Enable|On|True|DeployedMode") { $secWmi = "On" }
+   elseif ($val -match "(?i)Disable|Off|False|AuditMode") { $secWmi = "Off" }
   }
- }
 
- # 4) SecureBoot WMI cross-check signal (SecureBoot / SecBoot / SecureBootEnable)
- if ($name -match "(?i)^(SecureBoot|SecBoot|SecureBootEnable)$") {
-  [void]$evidence.Add(("Dell SecureBoot: " + $name + " = " + $val))
-  if ($val -match "(?i)Enable|On|True|DeployedMode") { $secWmi = "On" }
-  elseif ($val -match "(?i)Disable|Off|False|AuditMode") { $secWmi = "Off" }
- }
-
- # 5) UEFI Boot Path Security, Microsoft UEFI CA & Storage Operation (RAID On / VMD vs AHCI on OptiPlex D1/D8/DP)
- if ($name -match "(?i)^UefiBootPathSecurity$") {
-  [void]$evidence.Add(("Dell BootPathSecurity: " + $name + " = " + $val))
- } elseif ($name -match "(?i)^(SataOperation|EmbSata|StorageOperation)$") {
-  [void]$evidence.Add(("Dell StorageMode: " + $name + " = " + $val))
- } elseif ($name -match "(?i)^(EnableMicrosoftUefiCa|MicrosoftUefiCa)$") {
-  [void]$evidence.Add(("Dell MicrosoftUefiCA: " + $name + " = " + $val))
- }
+  if ($name -match "(?i)^(EnableMicrosoftUefiCa|MicrosoftUefiCa)$") {
+   [void]$evidence.Add(("Dell MicrosoftUefiCA: " + $name + " = " + $val))
+   if ($val -match "(?i)^(Disable|Disabled|Off|No|False)$") { $thirdPartyCaDisabled = $true }
+  }
  }
 
  if ($primaryDisabled.Count -gt 0 -and $primaryEnabled.Count -gt 0) {
@@ -619,13 +596,13 @@ function Resolve-DellBiosDiagnostics([array]$dellSettings) {
   FastBootDetail = $fastDetail
   FastBootMode = $fastMode
   SecureBootWmi = $secWmi
+  ThirdPartyCaDisabled = $thirdPartyCaDisabled
   PortWarn = $portWarn
   PortDetail = $portDetail
   Evidence = @($evidence)
  }
 }
 
-# Pure helper: Parse Lenovo WMI BIOS settings (root\WMI:Lenovo_BiosSetting, "Name,Value;...")
 function Resolve-LenovoBiosDiagnostics([array]$lenovoSettings) {
  $usbState = "Unknown"
  $usbDetail = ""
@@ -662,7 +639,6 @@ function Resolve-LenovoBiosDiagnostics([array]$lenovoSettings) {
  }
 }
 
-# Pure helper: Multi-signal Secure Boot cross-verification (UEFI API + Kernel Registry + DeviceGuard + Vendor WMI)
 function Resolve-SecureBootCrossCheck([string]$apiSignal, [string]$regSignal, [string]$wmiSignal, [string]$dgSignal = "Unavailable", [bool]$isLegacyMode = $false) {
  $signals = New-Object System.Collections.ArrayList
  [void]$signals.Add(("Confirm-SecureBootUEFI = " + $apiSignal))
@@ -695,7 +671,6 @@ function Resolve-SecureBootCrossCheck([string]$apiSignal, [string]$regSignal, [s
  } elseif ($isLegacyMode) {
   $state = "Off"
   $confidence = "LegacyNotSupported"
-  [void]$signals.Add("Legacy MBR BootMode -> SecureBoot Not Applicable (Off)")
  }
 
  return [PSCustomObject]@{
@@ -706,12 +681,10 @@ function Resolve-SecureBootCrossCheck([string]$apiSignal, [string]$regSignal, [s
  }
 }
 
-# Pure helper: Cross-check Vendor WMI vs NVRAM vs Physical USB to eliminate false positives
 function Resolve-BiosCrossCheckVerdict(
  [string]$vendor,
  [string]$wmiState,
  [string]$wmiDetail,
- [bool]$fastBootWarn,
  [bool]$portWarn,
  [string]$portDetail,
  [bool]$nvramHasStrictUsb,
@@ -728,7 +701,6 @@ function Resolve-BiosCrossCheckVerdict(
   $confidence = "Conflict"
   $hasConflict = $true
  } elseif ($wmiState -eq "Enabled") {
-  # Never mark PortBlocked if Windows already sees a connected physical USB disk ($physicalUsbCount > 0)!
   if ($portWarn -and $physicalUsbCount -eq 0 -and (-not $nvramHasStrictUsb) -and $matchedNvramCount -le 0) {
    $finalState = "PortBlocked"
    $confidence = "CrossChecked"
@@ -741,56 +713,27 @@ function Resolve-BiosCrossCheckVerdict(
    $confidence = "WmiOnly"
   }
  } elseif ($wmiState -eq "Disabled") {
-  # Cross-check: If WMI claims Disabled, yet NVRAM actually enumerated a connected USB, flag Conflict instead of blind false-positive!
   if ($matchedNvramCount -gt 0 -or ($physicalUsbCount -gt 0 -and $nvramHasStrictUsb)) {
    $finalState = "Conflict"
    $confidence = "Conflict"
    $hasConflict = $true
-   $summary = $wmiDetail + (U " / \uB2E8, UEFI NVRAM\uC5D0\uC11C USB \uBD80\uD305 \uD56D\uBAA9\uC774 \uC2E4\uC81C \uAC10\uC9C0\uB428 (\uAD50\uCC28 \uD655\uC778 \uD544\uC694)")
+   $summary = $wmiDetail + (U " / \uB2E8, UEFI NVRAM\uC5D0\uC11C USB \uBD80\uD305 \uD56D\uBAA9\uC774 \uC2E4\uC81C \uAC10\uC9C0\uB428")
   } else {
    $finalState = "Disabled"
    $confidence = if ($physicalUsbCount -gt 0) { "CrossConfirmed" } else { "WmiOnly" }
   }
  } else {
-  # Rule #5 strictly preserved: Never assume WMI-unsupported boards are ON
   if ($vendor -eq "Samsung") {
-   if ($matchedNvramCount -gt 0 -or $nvramHasStrictUsb) {
-    $finalState = "UnverifiableAMI"
-    $confidence = "NvramObserved"
-    $summary = U "Samsung/AMI WMI \uBBF8\uC9C0\uC6D0 (\uD655\uC778 \uBD88\uAC00) / NVRAM USB \uBD80\uD305 \uD56D\uBAA9 \uAD00\uCE21\uB428"
-   } elseif ($physicalUsbCount -gt 0) {
-    $finalState = "SuspectedDisabled"
-    $confidence = "Suspected"
-    $summary = U "Samsung/AMI USB \uC7A5\uCC29\uB428 / NVRAM \uBBF8\uB4F1\uB85D (Hot-Plug \uB610\uB294 Fast BIOS Mode / USB \uCC28\uB2E8 \uAC00\uB2A5)"
-   } else {
-    $finalState = "UnverifiableAMI"
-    $confidence = "Unverifiable"
-    $summary = U "Samsung/AMI BIOS WMI \uBBF8\uC9C0\uC6D0 - F2 BIOS\uC5D0\uC11C \uC9C1\uC811 \uD655\uC778 \uD544\uC694"
-   }
+   $finalState = if ($physicalUsbCount -gt 0 -and -not ($matchedNvramCount -gt 0 -or $nvramHasStrictUsb)) { "SuspectedDisabled" } else { "UnverifiableAMI" }
+   $confidence = if ($matchedNvramCount -gt 0 -or $nvramHasStrictUsb) { "NvramObserved" } else { "Unverifiable" }
+   $summary = U "Samsung/AMI BIOS WMI \uBBF8\uC9C0\uC6D0"
   } elseif ($wmiState -in @("UnverifiableHP","UnverifiableDell")) {
-   $finalState = $wmiState
-   if ($matchedNvramCount -gt 0 -or $nvramHasStrictUsb) {
-    $confidence = "NvramObserved"
-    $summary = $wmiDetail + (U " / NVRAM USB \uD56D\uBAA9 \uAD00\uCE21\uB428")
-   } elseif ($physicalUsbCount -gt 0) {
-    $finalState = "SuspectedDisabled"
-    $confidence = "Suspected"
-    $summary = $wmiDetail + (U " / USB \uC7A5\uCC29\uB428 \u00B7 NVRAM \uBBF8\uB4F1\uB85D")
-   } else {
-    $confidence = "Unverifiable"
-   }
-  } elseif ($matchedNvramCount -gt 0 -or $nvramHasStrictUsb) {
-   $finalState = "UnverifiableNVRAM"
-   $confidence = "NvramObserved"
-   $summary = U "WMI \uBBF8\uC9C0\uC6D0 (\uD655\uC778 \uBD88\uAC00) / NVRAM USB \uD56D\uBAA9 \uAC10\uC9C0\uB428"
-  } elseif ($physicalUsbCount -gt 0) {
-   $finalState = "SuspectedDisabled"
-   $confidence = "Suspected"
-   $summary = U "USB \uC7A5\uCC29\uB428 / NVRAM \uBBF8\uB4F1\uB85D (Hot-Plug \uB610\uB294 BIOS \uCC28\uB2E8 \uAC00\uB2A5)"
+   $finalState = if ($physicalUsbCount -gt 0 -and -not ($matchedNvramCount -gt 0 -or $nvramHasStrictUsb)) { "SuspectedDisabled" } else { $wmiState }
+   $confidence = if ($matchedNvramCount -gt 0 -or $nvramHasStrictUsb) { "NvramObserved" } else { "Unverifiable" }
   } else {
-   $finalState = "UnverifiableAMI"
-   $confidence = "Unverifiable"
-   $summary = U "WMI \uBBF8\uC9C0\uC6D0 - BIOS\uC5D0\uC11C \uC9C1\uC811 \uD655\uC778 \uD544\uC694"
+   $finalState = if ($matchedNvramCount -gt 0 -or $nvramHasStrictUsb) { "UnverifiableNVRAM" } elseif ($physicalUsbCount -gt 0) { "SuspectedDisabled" } else { "UnverifiableAMI" }
+   $confidence = if ($matchedNvramCount -gt 0 -or $nvramHasStrictUsb) { "NvramObserved" } else { "Unverifiable" }
+   $summary = U "WMI \uBBF8\uC9C0\uC6D0"
   }
  }
 
@@ -809,7 +752,6 @@ function Get-BiosDiagnostics($sysInfo, [array]$usbDisks, [array]$bcdEntries, [in
  $unknownDevRe = "^(?i)(unknown|" + (U "\uC54C\s*\uC218\s*\uC5C6\uC74C") + ")(\s|$)"
  $excludeDescPattern = "(?i)(Windows Boot Manager|" + [regex]::Escape($koBootMgr) + "|Hard Drive \(SATA|Hard Drive \(NVMe|PXE|IPV4|IPV6|IP4|IP6|HTTPs?\s*Boot|Network|Onboard NIC|Ethernet|GbE\s+Family|FE\s+Family|\bLAN\b|Wi-?Fi|Bluetooth|Built-in\s+EFI\s+Shell|SupportAssist|Sure\s*Recover|BIOS\s*Connect|Firmware\s*Update)"
 
- # Build dynamic USB model hints from connected USB disks so enclosures like 'HSEN 10G-NVME' or 'JMicron Generic SATA' are never dropped!
  $connectedUsbHints = New-Object System.Collections.ArrayList
  foreach ($ud in $usbDisks) {
   if ($ud -and $ud.FriendlyName) {
@@ -819,7 +761,6 @@ function Get-BiosDiagnostics($sysInfo, [array]$usbDisks, [array]$bcdEntries, [in
  }
  $usbHintRe = if ($connectedUsbHints.Count -gt 0) { ($connectedUsbHints | Select-Object -Unique) -join "|" } else { "" }
 
- # Strict NVRAM USB check (excludes disconnected 'unknown' ghost entries, HP bare BBS class placeholders with no device/path, USB NICs, and OEM recovery)
  $nvramUsbEntries = @(
   $bcdEntries | Where-Object {
    $desc = [string]$_.Description
@@ -829,6 +770,7 @@ function Get-BiosDiagnostics($sysInfo, [array]$usbDisks, [array]$bcdEntries, [in
    $matchesConnUsb = ($usbHintRe -and ($desc -match $usbHintRe))
    $isInternalBusOnly = (-not $matchesConnUsb) -and ($desc -match "(?i)\b(SATA\d*|NVMe\d*)\b") -and ($desc -notmatch "(?i)\bUSB\b|External|Removable")
    $_.Identifier -ne "{fwbootmgr}" -and $_.Identifier -ne "{bootmgr}" -and
+   ($desc -ne $script:FirmwareEntryLabel) -and
    ($desc -ne "SID Aux Tool - WinPE USB") -and
    (-not $isBarePlaceholder) -and
    (-not ($dev -and ($dev -match $unknownDevRe))) -and
@@ -844,12 +786,12 @@ function Get-BiosDiagnostics($sysInfo, [array]$usbDisks, [array]$bcdEntries, [in
  $evidence = New-Object System.Collections.ArrayList
  foreach ($bs in $bootModeDiag.Signals) { [void]$evidence.Add(("BootMode: " + $bs)) }
 
- # Query vendor WMI (HP: HP_BIOSEnumeration + HPBIOS_BIOSEnumeration + HP_BIOSSetting + HP_BIOSOrderedList | Dell: DCIM_BIOSEnumeration + biosattributes | Lenovo: Lenovo_BiosSetting)
  $wmiState = "Unknown"
  $wmiDetail = ""
  $fastBootWarn = $false
  $fastBootDetail = ""
  $secWmiSignal = "Unavailable"
+ $thirdPartyCaDisabled = $false
  $portWarn = $false
  $portDetail = ""
 
@@ -873,25 +815,19 @@ function Get-BiosDiagnostics($sysInfo, [array]$usbDisks, [array]$bcdEntries, [in
    $fastBootWarn = $hpRes.FastBootWarn
    $fastBootDetail = $hpRes.FastBootDetail
    $secWmiSignal = $hpRes.SecureBootWmi
+   $thirdPartyCaDisabled = [bool]$hpRes.ThirdPartyCaDisabled
    $portWarn = $hpRes.PortWarn
    $portDetail = $hpRes.PortDetail
    foreach ($ev in $hpRes.Evidence) { [void]$evidence.Add($ev) }
   } else {
    $wmiState = "UnverifiableHP"
-   $wmiDetail = U "HP WMI \uC870\uD68C \uC2E4\uD328 - F10 BIOS\uC5D0\uC11C \uC9C1\uC811 \uD655\uC778 \uD544\uC694"
-   [void]$evidence.Add("HP WMI: root\HP\InstrumentedBIOS unavailable or access denied")
+   $wmiDetail = U "HP WMI \uC870\uD68C \uC2E4\uD328"
   }
  } elseif ($vendor -eq "Dell") {
   $dellRaw = @()
-  try {
-   $dellRaw += @(Get-CimInstance -Namespace "root\dcim\sysman" -ClassName "DCIM_BIOSEnumeration" -ErrorAction Stop)
-  } catch {}
-  try {
-   $dellRaw += @(Get-CimInstance -Namespace "root\dcim\sysman\biosattributes" -ClassName "EnumerationAttribute" -ErrorAction Stop)
-  } catch {}
-  try {
-   $dellRaw += @(Get-CimInstance -Namespace "root\dcim\sysman\biosattributes" -ClassName "BooleanAttribute" -ErrorAction Stop)
-  } catch {}
+  try { $dellRaw += @(Get-CimInstance -Namespace "root\dcim\sysman" -ClassName "DCIM_BIOSEnumeration" -ErrorAction Stop) } catch {}
+  try { $dellRaw += @(Get-CimInstance -Namespace "root\dcim\sysman\biosattributes" -ClassName "EnumerationAttribute" -ErrorAction Stop) } catch {}
+  try { $dellRaw += @(Get-CimInstance -Namespace "root\dcim\sysman\biosattributes" -ClassName "BooleanAttribute" -ErrorAction Stop) } catch {}
 
   if ($dellRaw.Count -gt 0) {
    $dellRes = Resolve-DellBiosDiagnostics $dellRaw
@@ -899,37 +835,26 @@ function Get-BiosDiagnostics($sysInfo, [array]$usbDisks, [array]$bcdEntries, [in
    $wmiDetail = $dellRes.UsbDetail
    $fastBootWarn = $dellRes.FastBootWarn
    $fastBootDetail = $dellRes.FastBootDetail
-   if (-not $fastBootWarn -and $dellRes.FastBootMode -match "(?i)^Auto$" -and $usbDisks.Count -gt 0 -and $effectiveMatchCount -eq 0) {
-    $fastBootWarn = $true
-    $fastBootDetail = "Dell WMI: Fastboot = Auto (Thorough recommended for USB POST init)"
-   }
    $secWmiSignal = $dellRes.SecureBootWmi
+   $thirdPartyCaDisabled = [bool]$dellRes.ThirdPartyCaDisabled
    $portWarn = $dellRes.PortWarn
    $portDetail = $dellRes.PortDetail
    foreach ($ev in $dellRes.Evidence) { [void]$evidence.Add($ev) }
   } else {
    $wmiState = "UnverifiableDell"
-   $wmiDetail = U "Dell WMI \uBBF8\uC9C0\uC6D0(DCM/BIOS WMI \uC5C6\uC74C) - F2 BIOS\uC5D0\uC11C \uC9C1\uC811 \uD655\uC778 \uD544\uC694"
-   [void]$evidence.Add("Dell WMI: root\dcim\sysman and biosattributes unavailable")
+   $wmiDetail = U "Dell WMI \uBBF8\uC9C0\uC6D0"
   }
  } elseif ($sysInfo.HintVendor -eq "Lenovo") {
   $lenRaw = @()
-  try {
-   $lenRaw = @(Get-CimInstance -Namespace "root\WMI" -ClassName "Lenovo_BiosSetting" -ErrorAction Stop)
-  } catch {}
+  try { $lenRaw = @(Get-CimInstance -Namespace "root\WMI" -ClassName "Lenovo_BiosSetting" -ErrorAction Stop) } catch {}
   if ($lenRaw.Count -gt 0) {
    $lenRes = Resolve-LenovoBiosDiagnostics $lenRaw
    if ($lenRes.UsbState -ne "Unknown") { $wmiState = $lenRes.UsbState; $wmiDetail = $lenRes.UsbDetail }
    $fastBootWarn = $lenRes.FastBootWarn; $fastBootDetail = $lenRes.FastBootDetail; $secWmiSignal = $lenRes.SecureBootWmi
    foreach ($ev in $lenRes.Evidence) { [void]$evidence.Add($ev) }
-  } else {
-   [void]$evidence.Add("Vendor WMI: Lenovo_BiosSetting unavailable")
   }
- } else {
-  [void]$evidence.Add(("Vendor WMI: " + $vendor + " (BIOS WMI unsupported - conservative mode)"))
  }
 
- # 4-signal Secure Boot cross-check (Confirm-SecureBootUEFI + Kernel Registry + Win32_DeviceGuard + Vendor WMI)
  $secApi = "Unavailable"
  try {
   $sbVal = Confirm-SecureBootUEFI -ErrorAction Stop
@@ -959,19 +884,8 @@ function Get-BiosDiagnostics($sysInfo, [array]$usbDisks, [array]$bcdEntries, [in
  $secDiag = Resolve-SecureBootCrossCheck $secApi $secReg $secWmiSignal $secDg $isLegMode
  foreach ($ss in $secDiag.Signals) { [void]$evidence.Add(("SecureBoot: " + $ss)) }
 
- # Windows Fast Startup (informational cross-check)
- $winFastStartup = $null
- try {
-  $hb = (Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power" -Name "HiberbootEnabled" -ErrorAction Stop).HiberbootEnabled
-  $winFastStartup = ([int]$hb -eq 1)
-  [void]$evidence.Add(("Windows Fast Startup (HiberbootEnabled) = " + $winFastStartup))
- } catch {}
-
- [void]$evidence.Add(("Physical USB Disks Online = " + $usbDisks.Count))
- [void]$evidence.Add(("UEFI NVRAM Total Entries = " + $bcdEntries.Count + " | Strict USB Entries = " + $nvramUsbEntries.Count))
-
  $verdict = Resolve-BiosCrossCheckVerdict `
-  $vendor $wmiState $wmiDetail $fastBootWarn $portWarn $portDetail `
+  $vendor $wmiState $wmiDetail $portWarn $portDetail `
   $nvramHasStrictUsbEntry $usbDisks.Count $effectiveMatchCount
 
  return [PSCustomObject]@{
@@ -979,7 +893,7 @@ function Get-BiosDiagnostics($sysInfo, [array]$usbDisks, [array]$bcdEntries, [in
   SecureBoot = $secDiag.IsOnOrRisk
   SecureBootState = $secDiag.State
   SecureBootConfidence = $secDiag.Confidence
-  SecureBootSignals = $secDiag.Signals
+  ThirdPartyUefiCaDisabled = $thirdPartyCaDisabled
   UsbBootState = $verdict.UsbBootState
   UsbBootConfidence = $verdict.UsbBootConfidence
   UsbBootDetail = $verdict.UsbBootDetail
@@ -989,295 +903,9 @@ function Get-BiosDiagnostics($sysInfo, [array]$usbDisks, [array]$bcdEntries, [in
   FastBootDetail = $fastBootDetail
   PortWarn = $portWarn
   PortDetail = $portDetail
-  WindowsFastStartup = $winFastStartup
+  CanBootMenu = ($bootModeDiag.CanBootMenu -and (-not $verdict.IsConfirmedBlocked))
   BiosHint = $sysInfo.BiosHint
+  BiosGuideShort = $sysInfo.BiosGuideShort
   Evidence = @($evidence)
- }
-}
-
-# Format human-readable full BIOS Cross-Check report (for GUI Diagnostic Popup & Clipboard)
-function Format-BiosCrossCheckReport($sysInfo, $diag, $usbInfo, [array]$matchedEntries) {
- $sb = New-Object System.Text.StringBuilder
- [void]$sb.AppendLine("==================================================================")
- [void]$sb.AppendLine((U " [BIOS \uAD50\uCC28 \uAC80\uC99D \uC0C1\uC138 \uBCF4\uACE0\uC11C]"))
- [void]$sb.AppendLine("==================================================================")
- [void]$sb.AppendLine(("Tool Version : v" + $script:ToolVersion + " (build " + $script:BuildDate + " / " + $script:BuildCommit + ")"))
- $codeSuffix = if ($sysInfo.PSObject.Properties["AssetCode"] -and $sysInfo.AssetCode) { " (Code: " + $sysInfo.AssetCode + ")" } else { "" }
- $venTag = if ($sysInfo.Vendor -ne "Standard") { $sysInfo.Vendor } elseif ($sysInfo.PSObject.Properties["HintVendor"] -and $sysInfo.HintVendor) { $sysInfo.HintVendor } else { "Standard" }
- [void]$sb.AppendLine(("System       : [" + $venTag + "] " + $sysInfo.ModelName + $codeSuffix))
- if ($sysInfo.PSObject.Properties["CpuName"] -and $sysInfo.CpuName) { [void]$sb.AppendLine(("CPU          : " + $sysInfo.CpuName)) }
- [void]$sb.AppendLine(("Raw Vendor   : " + $sysInfo.RawVendor))
- if ($sysInfo.BiosVersion) { [void]$sb.AppendLine(("BIOS Version : " + $sysInfo.BiosVersion)) }
- [void]$sb.AppendLine(("Boot Mode    : " + $diag.BootMode.Mode + " (" + $diag.BootMode.Confidence + ")"))
- [void]$sb.AppendLine(("Secure Boot  : " + $diag.SecureBootState + " (" + $diag.SecureBootConfidence + ")"))
- [void]$sb.AppendLine(("USB Boot     : " + $diag.UsbBootState + " (" + $diag.UsbBootConfidence + ") - " + $diag.UsbBootDetail))
- if ($diag.FastBootWarn) { [void]$sb.AppendLine(("Fast Boot    : WARNING - " + $diag.FastBootDetail)) }
- if ($diag.PortWarn) { [void]$sb.AppendLine(("USB Ports    : WARNING - " + $diag.PortDetail)) }
- [void]$sb.AppendLine(("BIOS Hint    : " + $diag.BiosHint))
- [void]$sb.AppendLine("")
- [void]$sb.AppendLine((U "--- [\uC218\uC9D1\uB41C \uAD50\uCC28 \uAC80\uC99D \uC2E0\uD638 (Raw Evidence)] ---"))
- foreach ($ev in $diag.Evidence) {
-  [void]$sb.AppendLine((" * " + $ev))
- }
- [void]$sb.AppendLine("")
- [void]$sb.AppendLine((U "--- [\uBB3C\uB9AC USB \uBC0F NVRAM \uB9E4\uCE6D \uC694\uC57D] ---"))
- if ($usbInfo -and $usbInfo.PhysicalUsbList.Count -gt 0) {
-  foreach ($u in $usbInfo.PhysicalUsbList) {
-   $ro = if ($u.IsReadOnly) { " [ReadOnly]" } else { "" }
-   $sh = if ($u.PSObject.Properties["IsSelfHostUsb"] -and $u.IsSelfHostUsb) { " [SelfHost]" } else { "" }
-   $dEfi = if ($u.PSObject.Properties["BestEfiRelPath"] -and $u.BestEfiRelPath) { " | DirectEFI=" + $u.BestBootPartDisplay + $u.BestEfiRelPath } else { "" }
-   $lbl = if ($u.PSObject.Properties["DisplayLabel"] -and $u.DisplayLabel) { $u.DisplayLabel } else { $u.Model }
-   [void]$sb.AppendLine((" * Disk " + $u.DiskNumber + ": " + $lbl + " [" + $u.SizeGB + "]" + $sh + $ro + " | " + $u.Partitions + " | Ready=" + $u.IsEfiReady + $dEfi))
-  }
- } else {
-  [void]$sb.AppendLine(" * (No physical USB disk connected)")
- }
- if ($matchedEntries -and $matchedEntries.Count -gt 0) {
-  foreach ($m in $matchedEntries) {
-   [void]$sb.AppendLine((" -> MATCH [" + $m.MatchTag + "] " + $m.Description + " | Device=" + $m.Device + " | GUID=" + $m.Identifier))
-  }
- } else {
-  [void]$sb.AppendLine(" -> (0 NVRAM USB matches)")
- }
- return $sb.ToString()
-}
-
-# Contextual UX Guidance Engine for Pre-SID (plain commercial Korean, zero brackets/parentheses/jargon)
-function Get-PreSidGuidance($sysInfo, $efiRep, $diag, $usbInfo, [array]$matchedEntries, [bool]$step1Bypassed) {
- if ($diag -and -not $diag.BootMode.IsUefi) {
-  return [PSCustomObject]@{
-   Level = "Error"
-   Title = U "\uB808\uAC70\uC2DC \uBD80\uD305 \uBC29\uC2DD\uC774\uB77C \uC790\uB3D9 USB \uC7AC\uBD80\uD305\uC744 \uC9C0\uC6D0\uD558\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4"
-   Message = U "\uC7AC\uBD80\uD305\uD560 \uB54C \uC81C\uC870\uC0AC \uBD80\uD305 \uBA54\uB274 \uB2E8\uCD95\uD0A4\uB85C WinPE USB\uB97C \uC9C1\uC811 \uC120\uD0DD\uD574 \uC8FC\uC138\uC694. \uC0AC\uD6C4 \uD504\uB9B0\uD130 \uBCF5\uAD6C \uD0ED\uC740 \uC774 PC\uC5D0\uC11C\uB3C4 \uC815\uC0C1 \uC0AC\uC6A9\uD560 \uC218 \uC788\uC2B5\uB2C8\uB2E4."
-   RecommendedAction = "LEGACY_INFO"
-  }
- }
- if ($efiRep -and $efiRep.HasBlockingRisk -and -not $step1Bypassed) {
-  if ($efiRep.SplitBoot) {
-   return [PSCustomObject]@{
-    Level = "Error"
-    Title = U "Windows\uC640 \uBD80\uD305 \uD30C\uD2F0\uC158\uC774 \uC11C\uB85C \uB2E4\uB978 \uB514\uC2A4\uD06C\uC5D0 \uB098\uB258\uC5B4 \uC788\uC2B5\uB2C8\uB2E4"
-    Message = ((U "Disk ") + $efiRep.BootDisk + (U "\uACFC Disk ") + $efiRep.SysDisk + (U "\uC5D0 \uBD80\uD305 \uAD6C\uC131\uC774 \uBD84\uB9AC\uB418\uC5B4 \uC790\uB3D9 \uC815\uB9AC\uB97C \uC911\uB2E8\uD588\uC2B5\uB2C8\uB2E4. \uB514\uC2A4\uD06C \uAD6C\uC131\uC744 \uBA3C\uC800 \uD655\uC778\uD574 \uC8FC\uC138\uC694."))
-    RecommendedAction = "STEP1_SPLIT"
-   }
-  }
-  $cList = ($efiRep.ConflictItems | ForEach-Object { "Disk " + $_.DiskNumber }) -join ", "
-  if ($efiRep.ActionableConflictItems.Count -gt 0) {
-   return [PSCustomObject]@{
-    Level = "Error"
-    Title = U "\uBA3C\uC800 \uBCF4\uC870 \uB514\uC2A4\uD06C\uC758 \uC794\uC874 \uBD80\uD2B8\uB85C\uB354\uB97C \uC815\uB9AC\uD574 \uC8FC\uC138\uC694"
-    Message = ($cList + (U "\uC5D0 \uC774\uC804 \uBD80\uD2B8\uB85C\uB354\uAC00 \uB0A8\uC544 \uC788\uC2B5\uB2C8\uB2E4. SID \uBCC0\uACBD \uD6C4 \uBD80\uD305 \uC624\uB958\uB97C \uB9C9\uAE30 \uC704\uD574 1\uB2E8\uACC4\uC758 \uC794\uC874 \uBD80\uD2B8\uB85C\uB354 \uC815\uB9AC\uB97C \uBA3C\uC800 \uC2E4\uD589\uD574 \uC8FC\uC138\uC694."))
-    RecommendedAction = "STEP1_FIX"
-   }
-  }
-  return [PSCustomObject]@{
-   Level = "Warn"
-   Title = U "\uBCF4\uC870 \uB514\uC2A4\uD06C\uC5D0 \uC9C1\uC811 \uD655\uC778\uC774 \uD544\uC694\uD55C \uD56D\uBAA9\uC774 \uC788\uC2B5\uB2C8\uB2E4"
-   Message = ($cList + (U "\uC758 \uACBD\uACE0 \uC0C1\uD0DC\uB97C \uBA3C\uC800 \uD655\uC778\uD574 \uC8FC\uC138\uC694. \uC774\uC0C1\uC774 \uC5C6\uB2E4\uBA74 \uC704\uD5D8 \uD655\uC778 \uD6C4 \uAC74\uB108\uB6F0\uAE30\uB97C \uB20C\uB7EC 2\uB2E8\uACC4\uB85C \uC774\uB3D9\uD560 \uC218 \uC788\uC2B5\uB2C8\uB2E4."))
-   RecommendedAction = "STEP1_MANUAL"
-  }
- }
-
- # STEP 1 passed or explicitly bypassed -> guide STEP 2 based on cross-checked BIOS + USB state
- if ($diag.IsConfirmedBlocked) {
-  return [PSCustomObject]@{
-   Level = "Error"
-   Title = U "BIOS\uC5D0\uC11C USB \uBD80\uD305\uC774 \uCC28\uB2E8\uB418\uC5B4 \uC788\uC2B5\uB2C8\uB2E4"
-   Message = U "\uC544\uB798 BIOS \uC124\uC815 \uC5F4\uAE30\uB97C \uB20C\uB7EC USB \uBD80\uD305 \uC635\uC158\uC744 \uD5C8\uC6A9\uC73C\uB85C \uBCC0\uACBD\uD55C \uB4A4 \uB2E4\uC2DC \uC2DC\uB3C4\uD574 \uC8FC\uC138\uC694."
-   RecommendedAction = "BIOS_SETUP"
-  }
- }
- if (-not $usbInfo -or $usbInfo.PhysicalUsbList.Count -eq 0) {
-  $sbExtra = if ($diag.SecureBootState -eq "On") { U " \uBE44\uC11C\uBA85 WinPE\uB97C \uC0AC\uC6A9\uD55C\uB2E4\uBA74 BIOS\uC5D0\uC11C \uBCF4\uC548 \uBD80\uD305\uB3C4 \uD568\uAED8 \uD655\uC778\uD574 \uC8FC\uC138\uC694." } else { "" }
-  return [PSCustomObject]@{
-   Level = "Info"
-   Title = U "WinPE \uBD80\uD305 USB\uB97C \uC5F0\uACB0\uD574 \uC8FC\uC138\uC694"
-   Message = (U "\uB0B4\uC7A5 \uB514\uC2A4\uD06C \uC810\uAC80\uC744 \uD1B5\uACFC\uD588\uC2B5\uB2C8\uB2E4. WinPE USB\uB97C PC\uC5D0 \uAF42\uC740 \uB4A4 USB \uB2E4\uC2DC \uCC3E\uAE30\uB97C \uB20C\uB7EC \uC8FC\uC138\uC694.") + $sbExtra
-   RecommendedAction = "PLUG_USB"
-  }
- }
- if ($matchedEntries -and $matchedEntries.Count -gt 0) {
-  $hasVentoyUsb = ($null -ne $usbInfo.PSObject.Properties["IsVentoy"] -and [bool]$usbInfo.IsVentoy) -or (($matchedEntries | Where-Object { [string]$_.Description -match "(?i)Ventoy" }).Count -gt 0)
-  if ($diag.SecureBootState -eq "On" -and $hasVentoyUsb) {
-   return [PSCustomObject]@{
-    Level = "Warn"
-    Title = U "Ventoy \uBD80\uD305 \uB514\uC2A4\uD06C\uB294 \uBCF4\uC548 \uBD80\uD305 \uD574\uC81C\uAC00 \uD544\uC694\uD560 \uC218 \uC788\uC2B5\uB2C8\uB2E4"
-    Message = U "\uBCF4\uC548 \uBD80\uD305\uC774 \uCF1C\uC838 \uC788\uC5B4 Ventoy \uBD80\uD305\uC774 \uCC28\uB2E8\uB420 \uC218 \uC788\uC2B5\uB2C8\uB2E4. BIOS \uC124\uC815 \uC5F4\uAE30\uB85C \uBCF4\uC548 \uBD80\uD305\uC744 \uB044\uAC70\uB098 \uC544\uB798 USB \uC7AC\uBD80\uD305\uC744 \uC2DC\uB3C4\uD574 \uC8FC\uC138\uC694."
-    RecommendedAction = "BIOS_SETUP"
-   }
-  }
-  if ($diag.SecureBootState -in @("On","Conflict")) {
-   return [PSCustomObject]@{
-    Level = "Warn"
-    Title = U "WinPE USB \uBD80\uD305 \uC900\uBE44 \uC644\uB8CC \u00B7 \uBCF4\uC548 \uBD80\uD305 \uCF1C\uC9D0"
-    Message = U "\uD45C\uC900 Windows PE\uB294 \uBC14\uB85C \uC120\uD0DD\uD55C USB\uB85C \uC7AC\uBD80\uD305\uD560 \uC218 \uC788\uC2B5\uB2C8\uB2E4. \uBE44\uC11C\uBA85 USB\uB77C \uBD80\uD305\uC774 \uCC28\uB2E8\uB420 \uB54C\uB9CC BIOS \uC124\uC815 \uC5F4\uAE30\uC5D0\uC11C \uBCF4\uC548 \uBD80\uD305\uC744 \uD574\uC81C\uD574 \uC8FC\uC138\uC694."
-    RecommendedAction = "USB_REBOOT"
-   }
-  }
-  if ($diag.HasSignalConflict) {
-   return [PSCustomObject]@{
-    Level = "Warn"
-    Title = U "BIOS \uC124\uC815\uACFC \uD38C\uC6E8\uC5B4 \uBAA9\uB85D \uAC04 \uCC28\uC774\uAC00 \uAC10\uC9C0\uB418\uC5C8\uC2B5\uB2C8\uB2E4"
-    Message = U "USB \uBD80\uD305 \uD56D\uBAA9\uC774 \uC2E4\uC81C \uBAA9\uB85D\uC5D0\uC11C \uD655\uC778\uB418\uC5C8\uC2B5\uB2C8\uB2E4. BIOS \uC9C4\uB2E8 \uC0C1\uC138\uB97C \uD655\uC778\uD558\uAC70\uB098 \uC544\uB798 \uC120\uD0DD\uD55C USB\uB85C \uC7AC\uBD80\uD305\uC744 \uC2DC\uB3C4\uD574 \uC8FC\uC138\uC694."
-    RecommendedAction = "USB_REBOOT"
-   }
-  }
-  return [PSCustomObject]@{
-   Level = "OK"
-   Title = U "WinPE USB\uB85C \uC7AC\uBD80\uD305\uD560 \uC900\uBE44\uAC00 \uC644\uB8CC\uB418\uC5C8\uC2B5\uB2C8\uB2E4"
-   Message = U "2\uB2E8\uACC4 \uBAA9\uB85D\uC5D0\uC11C \uBD80\uD305\uD560 USB\uAC00 \uB9DE\uB294\uC9C0 \uD655\uC778\uD55C \uB4A4 \uC120\uD0DD\uD55C USB\uB85C \uC7AC\uBD80\uD305\uC744 \uB20C\uB7EC \uC8FC\uC138\uC694."
-   RecommendedAction = "USB_REBOOT"
-  }
- }
-
- # Physical USB plugged in, 0 NVRAM matches -> check if Direct UEFI EFI boot is available on the USB!
- $hasDirectBootProp = ($null -ne $usbInfo.PSObject.Properties["AnyDirectBootUsb"] -and [bool]$usbInfo.AnyDirectBootUsb)
- if ($hasDirectBootProp) {
-  $hasVentoyDirect = ($null -ne $usbInfo.PSObject.Properties["IsVentoy"] -and [bool]$usbInfo.IsVentoy)
-  if ($diag.SecureBootState -eq "On" -and $hasVentoyDirect) {
-   return [PSCustomObject]@{
-    Level = "Warn"
-    Title = U "Ventoy \uBD80\uD305 \uB514\uC2A4\uD06C\uB294 \uBCF4\uC548 \uBD80\uD305 \uD574\uC81C\uAC00 \uD544\uC694\uD560 \uC218 \uC788\uC2B5\uB2C8\uB2E4"
-    Message = U "\uBCF4\uC548 \uBD80\uD305\uC774 \uCF1C\uC838 \uC788\uC5B4 Ventoy \uBD80\uD305\uC774 \uCC28\uB2E8\uB420 \uC218 \uC788\uC2B5\uB2C8\uB2E4. BIOS \uC124\uC815 \uC5F4\uAE30\uB85C \uBCF4\uC548 \uBD80\uD305\uC744 \uB044\uAC70\uB098 \uC544\uB798 \uC120\uD0DD\uD55C USB\uB85C \uC7AC\uBD80\uD305\uC744 \uC2DC\uB3C4\uD574 \uC8FC\uC138\uC694."
-    RecommendedAction = "USB_REBOOT"
-   }
-  }
-  if ($diag.FastBootWarn) {
-   return [PSCustomObject]@{
-    Level = "Warn"
-    Title = U "WinPE USB \uBD80\uD305 \uC900\uBE44 \uC644\uB8CC \u00B7 \uBE60\uB978 \uBD80\uD305 \uCF1C\uC9D0"
-    Message = U "USB\uC758 EFI \uBD80\uD305 \uC601\uC5ED\uC744 \uD655\uC778\uD588\uC2B5\uB2C8\uB2E4. \uC120\uD0DD\uD55C USB\uB85C \uC7AC\uBD80\uD305\uC744 \uB20C\uB7EC \uBC14\uB85C \uBD80\uD305\uD558\uACE0, \uB9CC\uC57D \uAC74\uB108\uB6F0\uBA74 BIOS\uC5D0\uC11C \uBE60\uB978 \uBD80\uD305\uC744 \uAEBC \uC8FC\uC138\uC694."
-    RecommendedAction = "USB_REBOOT"
-   }
-  }
-  if ($diag.SecureBootState -in @("On","Conflict")) {
-   $hasUefiNtfs = ($null -ne $usbInfo.PSObject.Properties["IsUefiNtfs"] -and [bool]$usbInfo.IsUefiNtfs)
-   $sbDirectMsg = if ($hasUefiNtfs) {
-    U "USB\uC758 EFI \uBD80\uD305 \uC601\uC5ED\uC744 \uD655\uC778\uD588\uC2B5\uB2C8\uB2E4. \uBC14\uB85C \uC120\uD0DD\uD55C USB\uB85C \uC7AC\uBD80\uD305\uC744 \uC2DC\uB3C4\uD558\uB418, \uBCF4\uC548 \uBD80\uD305 \uC778\uC99D \uCC28\uB2E8 \uC2DC BIOS\uC5D0\uC11C \uBCF4\uC548 \uBD80\uD305\uC744 \uAEBC \uC8FC\uC138\uC694."
-   } else {
-    U "USB\uC758 EFI \uBD80\uD305 \uC601\uC5ED\uC744 \uD655\uC778\uD588\uC2B5\uB2C8\uB2E4. \uD45C\uC900 WinPE\uB294 \uBC14\uB85C \uC120\uD0DD\uD55C USB\uB85C \uC7AC\uBD80\uD305\uD560 \uC218 \uC788\uC73C\uBA70, \uBE44\uC11C\uBA85 PE \uCC28\uB2E8 \uC2DC\uC5D0\uB9CC \uBCF4\uC548 \uBD80\uD305\uC744 \uAEBC \uC8FC\uC138\uC694."
-   }
-   return [PSCustomObject]@{
-    Level = "Warn"
-    Title = U "WinPE USB \uBD80\uD305 \uC900\uBE44 \uC644\uB8CC \u00B7 \uBCF4\uC548 \uBD80\uD305 \uCF1C\uC9D0"
-    Message = $sbDirectMsg
-    RecommendedAction = "USB_REBOOT"
-   }
-  }
-  $samNote = if ($sysInfo -and $sysInfo.Vendor -eq "Samsung") {
-   U " \uC7AC\uBD80\uD305 \uD6C4 \uBC14\uB85C Windows\uB85C \uCF1C\uC9C0\uBA74 F2 BIOS\uC5D0\uC11C Fast BIOS Mode\uB97C \uAEBC \uC8FC\uC138\uC694."
-  } else { "" }
-  return [PSCustomObject]@{
-   Level = "OK"
-   Title = U "WinPE USB\uB85C \uC7AC\uBD80\uD305\uD560 \uC900\uBE44\uAC00 \uC644\uB8CC\uB418\uC5C8\uC2B5\uB2C8\uB2E4"
-   Message = (U "USB\uC758 EFI \uBD80\uD305 \uC601\uC5ED\uC744 \uD655\uC778\uD588\uC2B5\uB2C8\uB2E4. 2\uB2E8\uACC4 \uBAA9\uB85D\uC5D0\uC11C USB\uB97C \uD655\uC778\uD55C \uB4A4 \uC120\uD0DD\uD55C USB\uB85C \uC7AC\uBD80\uD305\uC744 \uB20C\uB7EC \uC8FC\uC138\uC694.") + $samNote
-   RecommendedAction = "USB_REBOOT"
-  }
- }
-
- $hasAnyEfiProp = ($null -ne $usbInfo.PSObject.Properties["AnyEfiReadyUsb"])
- $efiReadyUsb = if ($hasAnyEfiProp) { [bool]$usbInfo.AnyEfiReadyUsb } else { $true }
- if (-not $efiReadyUsb) {
-  return [PSCustomObject]@{
-   Level = "Warn"
-   Title = U "\uC5F0\uACB0\uB41C USB\uC5D0\uC11C UEFI \uBD80\uD305 \uD30C\uC77C\uC774 \uD655\uC778\uB418\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4"
-   Message = U "\uC77C\uBC18 \uB370\uC774\uD130 USB\uC774\uAC70\uB098 \uC228\uAE40 \uD30C\uD2F0\uC158\uC77C \uC218 \uC788\uC2B5\uB2C8\uB2E4. WinPE \uBD80\uD305 USB\uAC00 \uB9DE\uB2E4\uBA74 \uC544\uB798 \uACE0\uAE09 \uBD80\uD305\uC73C\uB85C \uC774\uB3D9\uC744 \uB20C\uB7EC \uC8FC\uC138\uC694."
-   RecommendedAction = "ADV_BOOT"
-  }
- }
-
- if ($diag.FastBootWarn) {
-  return [PSCustomObject]@{
-   Level = "Warn"
-   Title = U "\uBE60\uB978 \uBD80\uD305 \uB610\uB294 Windows \uC2E4\uD589 \uC911 \uC5F0\uACB0\uB85C \uD38C\uC6E8\uC5B4 \uBAA9\uB85D \uAC31\uC2E0 \uC804\uC785\uB2C8\uB2E4"
-   Message = U "\uBC29\uAE08 \uAF42\uC740 \uBD80\uD305 \uB514\uC2A4\uD06C\uB77C\uBA74 \uACE0\uAE09 \uBD80\uD305\uC73C\uB85C \uC774\uB3D9\uC744 \uB20C\uB7EC \uC8FC\uC138\uC694. \uB2E4\uC74C\uC5D0\uB3C4 \uC778\uC2DD\uB418\uC9C0 \uC54A\uC73C\uBA74 BIOS \uC124\uC815 \uC5F4\uAE30\uC5D0\uC11C \uBE60\uB978 \uBD80\uD305\uC744 \uD574\uC81C\uD574 \uC8FC\uC138\uC694."
-   RecommendedAction = "ADV_BOOT"
-  }
- }
-
- return [PSCustomObject]@{
-  Level = "Info"
-  Title = U "\uBD80\uD305 \uB514\uC2A4\uD06C\uAC00 \uC778\uC2DD\uB418\uC5C8\uC2B5\uB2C8\uB2E4 \u00B7 \uACE0\uAE09 \uBD80\uD305\uC5D0\uC11C \uC120\uD0DD\uD574 \uC8FC\uC138\uC694"
-  Message = U "Windows \uC2E4\uD589 \uC911 \uC5F0\uACB0\uB41C USB\uB294 \uD38C\uC6E8\uC5B4 \uBAA9\uB85D \uAC31\uC2E0 \uC804\uC774\uBBC0\uB85C \uC544\uB798 \uACE0\uAE09 \uBD80\uD305\uC73C\uB85C \uC774\uB3D9\uC744 \uB20C\uB7EC \uC7A5\uCE58 \uC0AC\uC6A9 \uBA54\uB274\uC5D0\uC11C USB\uB97C \uACE8\uB77C \uC8FC\uC138\uC694."
-  RecommendedAction = "ADV_BOOT"
- }
-}
-
-function Show-BiosStatusDashboard($diag, [bool]$step1Bypassed) {
- if ($step1Bypassed) {
-  Write-Host (U " * STEP 1 \uBD80\uD2B8\uB85C\uB354 \uC810\uAC80 : [\uC8FC\uC758 - \uC0AC\uC6A9\uC790 \uD655\uC778(IGNORE)\uC73C\uB85C \uAC74\uB108\uB700]") -ForegroundColor Yellow
- } else {
-  Write-Host (U " * STEP 1 \uBD80\uD2B8\uB85C\uB354 \uC810\uAC80 : [\uD1B5\uACFC - \uCDA9\uB3CC \uC5C6\uC74C]") -ForegroundColor Green
- }
-
- if ($diag.SecureBootState -eq "On") {
-  Write-Host ((U " * Secure Boot (\uBCF4\uC548 \uBD80\uD305) : [\uD65C\uC131\uD654\uB428 - ON (\uACBD\uACE0)] [") + $diag.SecureBootConfidence + "]") -ForegroundColor Red
- } elseif ($diag.SecureBootState -eq "Conflict") {
-  Write-Host (U " * Secure Boot (\uBCF4\uC548 \uBD80\uD305) : [\uC2E0\uD638 \uCDA9\uB3CC - \uD655\uC778 \uD544\uC694 (\uACBD\uACE0)]") -ForegroundColor Red
- } elseif ($diag.SecureBootState -eq "Off") {
-  Write-Host ((U " * Secure Boot (\uBCF4\uC548 \uBD80\uD305) : [\uBE44\uD65C\uC131\uD654 - OFF (\uC815\uC0C1)] [") + $diag.SecureBootConfidence + "]") -ForegroundColor Green
- } else {
-  Write-Host (U " * Secure Boot (\uBCF4\uC548 \uBD80\uD305) : [\uD655\uC778 \uBD88\uAC00 - BIOS \uD655\uC778 \uAD8C\uC7A5]") -ForegroundColor Yellow
- }
-
- if ($diag.UsbBootState -eq "Disabled" -or $diag.UsbBootState -eq "PortBlocked") {
-  Write-Host ((U " * BIOS USB Boot \uC635\uC158 : [\uBE44\uD65C\uC131\uD654 - OFF (\uACBD\uACE0)] (") + $diag.UsbBootDetail + ")") -ForegroundColor Red
- } elseif ($diag.UsbBootState -eq "Conflict") {
-  Write-Host ((U " * BIOS USB Boot \uC635\uC158 : [\uAD50\uCC28 \uAC80\uC99D \uCDA9\uB3CC - \uC8FC\uC758] (") + $diag.UsbBootDetail + ")") -ForegroundColor Yellow
- } elseif ($diag.UsbBootState -eq "SuspectedDisabled") {
-  Write-Host ((U " * BIOS USB Boot \uC635\uC158 : [\uBE44\uD65C\uC131\uD654 \uC758\uC2EC - \uACBD\uACE0] (") + $diag.UsbBootDetail + ")") -ForegroundColor Red
- } elseif ($diag.UsbBootState -eq "Enabled") {
-  Write-Host ((U " * BIOS USB Boot \uC635\uC158 : [\uD65C\uC131\uD654\uB428 - ON (\uC815\uC0C1)] [") + $diag.UsbBootConfidence + "] (" + $diag.UsbBootDetail + ")") -ForegroundColor Green
- } else {
-  Write-Host ((U " * BIOS USB Boot \uC635\uC158 : [\uD655\uC778 \uBD88\uAC00] (") + $diag.UsbBootDetail + ")") -ForegroundColor Yellow
- }
-
- if ($diag.FastBootWarn) {
-  Write-Host ((U " * BIOS Fast Boot \uC635\uC158 : [\uD65C\uC131\uD654\uB428 - \uC8FC\uC758] (") + $diag.FastBootDetail + ")") -ForegroundColor Yellow
- }
- Write-Host (" * BIOS Hint          : " + $diag.BiosHint) -ForegroundColor DarkGray
-}
-
-# Gate 1: Secure Boot / Confirmed Disabled USB Boot (Console TUI)
-function Invoke-Gate1Check($diag, [array]$bcdOutput, [int]$matchedCount = 0, [bool]$isVentoy = $false, [bool]$anyDirectBoot = $false) {
- if (-not ($diag.SecureBoot -or $diag.IsConfirmedBlocked)) {
-  return "CONTINUE"
- }
- # Standard Microsoft-signed WinPE can boot with Secure Boot ON when USB is matched in NVRAM or Direct-EFI ready (unless Ventoy)
- if (-not $diag.IsConfirmedBlocked -and $diag.SecureBootState -eq "On" -and ($matchedCount -gt 0 -or $anyDirectBoot) -and -not $isVentoy) {
-  Write-Host (U "`n [\uC548\uB0B4] Secure Boot\uAC00 \uCF1C\uC838 \uC788\uC73C\uB098 \uD45C\uC900 \uC11C\uBA85 WinPE\uB294 \uBC14\uB85C \uBD80\uD305\uD560 \uC218 \uC788\uC2B5\uB2C8\uB2E4 (\uBE44\uC11C\uBA85 USB \uCC28\uB2E8 \uC2DC [B] BIOS \uC124\uC815 \uC0AC\uC6A9).") -ForegroundColor Yellow
-  return "CONTINUE"
- }
-
- while ($true) {
-  Write-Host "`n==================================================================" -ForegroundColor Red
-  Write-Host (U " [\uACBD\uACE0] BIOS \uBD80\uD305 \uCC28\uB2E8 \uC694\uC18C\uAC00 \uAC10\uC9C0\uB418\uC5C8\uC2B5\uB2C8\uB2E4!") -ForegroundColor Red
-  if ($diag.SecureBoot) {
-   Write-Host (U " - Secure Boot\uAC00 \uCF1C\uC838 \uC788\uAC70\uB098 \uC2E0\uD638 \uCDA9\uB3CC \uC0C1\uD0DC\uC785\uB2C8\uB2E4 (WinPE \uCC28\uB2E8 \uAC00\uB2A5).") -ForegroundColor Yellow
-  }
-  if ($diag.IsConfirmedBlocked) {
-   Write-Host ((U " - BIOS\uC5D0\uC11C USB \uBD80\uD305/\uD3EC\uD2B8 \uC635\uC158\uC774 \uBE44\uD65C\uC131\uD654\uB418\uC5B4 \uC788\uC2B5\uB2C8\uB2E4: ") + $diag.UsbBootDetail) -ForegroundColor Yellow
-  }
-  Write-Host (" - " + $diag.BiosHint) -ForegroundColor DarkGray
-  Write-Host "==================================================================" -ForegroundColor Red
-  Write-Host (U " [Enter \uB610\uB294 B] \uC989\uC2DC BIOS \uD38C\uC6E8\uC5B4 \uC124\uC815\uC73C\uB85C \uC7AC\uBD80\uD305 (\uAD8C\uC7A5)") -ForegroundColor Cyan
-  Write-Host (U " [I] \uACBD\uACE0\uB97C \uBB34\uC2DC\uD558\uACE0 USB \uBD80\uD305 \uBAA9\uB85D \uAC80\uC0C9 \uACC4\uC18D \uC9C4\uD589") -ForegroundColor White
-  Write-Host (U " [E] \uB0B4\uC7A5 \uBD80\uD2B8\uB85C\uB354 \uAD00\uB9AC | [D] NVRAM \uC6D0\uBCF8 | [L] \uB514\uC2A4\uD06C \uC9C4\uB2E8") -ForegroundColor DarkCyan
-  Write-Host (U " [M] \uBA54\uC778 \uBA54\uB274\uB85C \uB3CC\uC544\uAC00\uAE30") -ForegroundColor Gray
-  Write-Host "------------------------------------------------------------------" -ForegroundColor DarkGray
-  $gateChoice = (Read-Host (U "\uC791\uC5C5\uC744 \uC120\uD0DD\uD558\uC138\uC694 (Enter=BIOS \uC9C4\uC785)")).Trim()
-  if ($gateChoice -eq "" -or $gateChoice -match "^[bB]$") {
-   $null = Invoke-SafeReboot "/r /fw /f /t 0" "BIOS Setup"
-  } elseif ($gateChoice -match "^[eE]$") {
-   Show-BootloaderManager $false
-  } elseif ($gateChoice -match "^[dD]$") {
-   Show-BcdDebug $bcdOutput
-  } elseif ($gateChoice -match "^[lL]$") {
-   Show-DiskDebug
-  } elseif ($gateChoice -match "^[iI]$") {
-   return "CONTINUE"
-  } elseif ($gateChoice -match "^[mMqQ]$") {
-   return "RETURN_MAIN"
-  }
  }
 }

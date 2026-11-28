@@ -1,11 +1,11 @@
 # ==============================================================================
-# Build & Verification Script for SID_Change_Aux_Tool.bat
+# Build & Verification Script for OneClick_USB_Boot.bat
 # Combines modules/ into a single 100% pure-ASCII CRLF hybrid .bat deliverable
 # and runs strict static/syntax/safety checks.
 # ==============================================================================
 [CmdletBinding()]
 param(
-    [string]$OutputName = "SID_Change_Aux_Tool.bat",
+    [string]$OutputName = "OneClick_USB_Boot.bat",
     [switch]$VerifyOnly,
     [ValidateSet("", "Major", "Minor", "Patch")]
     [string]$Bump = ""
@@ -53,12 +53,9 @@ if ($gitExe) {
 
 $moduleOrder = @(
     "01_Bootstrap_And_Helpers.bat",
-    "02_Bootloader_Conflict_Module.ps1",
+    "02_Disk_And_Usb_Classifier.ps1",
     "03_Vendor_Bios_Diagnostics.ps1",
-    "04_Usb_Matching_And_Reboot.ps1",
-    "05_PostSid_Spooler_Module.ps1",
-    "06_Gui_WinForms.ps1",
-    "07_Main_Entry.ps1"
+    "04_Usb_Boot_Engine.ps1"
 )
 
 function Test-PureAsciiBytes {
@@ -149,12 +146,10 @@ $outBytes = [System.IO.File]::ReadAllBytes($outputPath)
 if ($outBytes.Length -ge 3 -and $outBytes[0] -eq 0xEF -and $outBytes[1] -eq 0xBB -and $outBytes[2] -eq 0xBF) {
     $allErrors += "${OutputName}: UTF-8 BOM detected"
 }
-$asciiErrs = Test-PureAsciiBytes -Bytes $outBytes -Label $OutputName
-$allErrors += $asciiErrs
+$allErrors += Test-PureAsciiBytes -Bytes $outBytes -Label $OutputName
 
 # 2. Strict CRLF line ending check
-$crlfErrs = Test-StrictCrlf -Bytes $outBytes -Label $OutputName
-$allErrors += $crlfErrs
+$allErrors += Test-StrictCrlf -Bytes $outBytes -Label $OutputName
 
 # 3. Polyglot Batch Wrapper integrity check
 $outText = [System.Text.Encoding]::ASCII.GetString($outBytes)
@@ -194,7 +189,7 @@ foreach ($um in $uLiterals) {
     }
 }
 
-# 6. Safety rule checks (HANDOVER.md rule #4)
+# 6. Destructive command safety checks
 if ($outText -match '(?i)\bdelete\s+partition\b') {
     $allErrors += "${OutputName}: Forbidden destructive command 'delete partition' detected!"
 }
