@@ -54,6 +54,38 @@ Assert-True ($decoded.StartsWith([char]0xACBD + [char]0xACE0)) "U() decodes Hang
 $sysDriveNt = Resolve-DosDeviceTarget $env:SystemDrive
 Assert-True ($sysDriveNt -match '^\\Device\\HarddiskVolume\d+$') "Resolve-DosDeviceTarget resolves SystemDrive to \Device\HarddiskVolumeX"
 
+$nativeStorageReady = Initialize-NativeStorage
+Assert-True $nativeStorageReady "Native storage interop compiles in C# 5 mode"
+if ($nativeStorageReady) {
+    $layoutBytes = New-Object byte[] 192
+    [BitConverter]::GetBytes([int]1).CopyTo($layoutBytes, 0)
+    [BitConverter]::GetBytes([int]1).CopyTo($layoutBytes, 4)
+    [BitConverter]::GetBytes([int]1).CopyTo($layoutBytes, 48)
+    [BitConverter]::GetBytes([long]1MB).CopyTo($layoutBytes, 56)
+    [BitConverter]::GetBytes([long]512MB).CopyTo($layoutBytes, 64)
+    [BitConverter]::GetBytes([int]3).CopyTo($layoutBytes, 72)
+    ([guid]$script:GptEfiGuid).ToByteArray().CopyTo($layoutBytes, 80)
+    $fixtureGuid = [guid]'77770000-0000-0000-0000-000000000003'
+    $fixtureGuid.ToByteArray().CopyTo($layoutBytes, 96)
+
+    $decodedLayout = [OneClickStorage.Native]::DecodeLayout($layoutBytes)
+    Assert-Eq $decodedLayout.PartitionStyle "GPT" "IOCTL layout decodes GPT"
+    Assert-Eq $decodedLayout.Partitions[0].PartitionNumber 3 "IOCTL layout keeps native partition numbering"
+    Assert-Eq $decodedLayout.Partitions[0].Offset 1MB "IOCTL layout decodes the 64-bit byte offset"
+    Assert-Eq $decodedLayout.Partitions[0].GptType $script:GptEfiGuid "IOCTL layout decodes ESP type"
+    Assert-Eq $decodedLayout.Partitions[0].Guid ($fixtureGuid.ToString("B")) "IOCTL layout decodes the GPT partition GUID"
+    Assert-True ($null -eq [OneClickStorage.Native]::DecodeLayout($layoutBytes[0..71])) "IOCTL layout rejects a truncated partition record"
+
+    [BitConverter]::GetBytes([int]0).CopyTo($layoutBytes, 0)
+    [BitConverter]::GetBytes([int]0).CopyTo($layoutBytes, 48)
+    $layoutBytes[80] = 239
+    $layoutBytes[81] = 1
+    $decodedLayout = [OneClickStorage.Native]::DecodeLayout($layoutBytes)
+    Assert-Eq $decodedLayout.PartitionStyle "MBR" "IOCTL layout decodes MBR"
+    Assert-Eq $decodedLayout.Partitions[0].MbrType 239 "IOCTL layout keeps the MBR EFI partition type"
+    Assert-Eq $decodedLayout.Partitions[0].IsActive $true "IOCTL layout keeps the MBR active flag"
+}
+
 $enBcd = @(
     "Firmware Boot Manager",
     "---------------------",
@@ -226,6 +258,148 @@ try {
     Assert-Eq $infoLegacy.PhysicalUsbList[0].IsUefiBootable $false "Legacy-only USB has IsUefiBootable=false"
 
     # --------------------------------------------------------------------------
+    # Exercise the real storage/classifier/inspection pipeline with unavailable CIM providers.
+    & {
+        $blockedCalls = New-Object 'System.Collections.Generic.List[string]'
+        foreach ($blockedCommand in @("Get-Disk", "Get-Partition", "Get-Volume", "Get-CimInstance", "Get-PnpDeviceProperty")) {
+            Set-Item -LiteralPath ("Function:local:" + $blockedCommand) -Value {
+                $blockedCalls.Add($MyInvocation.MyCommand.Name)
+                throw "Mocked broken Windows CIM provider"
+            }
+        }
+        Assert-True ((Get-Command Get-Disk).CommandType -eq "Function") "Storage regression intercepts the CIM-backed cmdlets"
+
+        $diskRows = @(
+            @(10, "USB", "Windows OS disk"),
+            @(11, "USB", "Windows system disk"),
+            @(12, "RAID", "Intel VMD RTL9210"),
+            @(13, "SATA", "Internal hot-plug SATA"),
+            @(14, "File Backed Virtual", "Microsoft Virtual Disk"),
+            @(15, "SCSI", "RTL9210 external enclosure"),
+            @(16, "NVMe", "Internal NVMe")
+        )
+        $basicType = "{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}"
+        $fixtureParts = @(
+            [PSCustomObject]@{ PartitionNumber = 1; Offset = 1MB; Size = 512MB; GptType = $script:GptEfiGuid; Guid = "{77770000-0000-0000-0000-000000000001}"; MbrType = $null },
+            [PSCustomObject]@{ PartitionNumber = 2; Offset = 513MB; Size = 4GB; GptType = $basicType; Guid = ""; MbrType = $null },
+            [PSCustomObject]@{ PartitionNumber = 3; Offset = 4609MB; Size = 8GB; GptType = $basicType; Guid = ""; MbrType = $null }
+        )
+        $fixtureUsbVolumes = @(
+            [PSCustomObject]@{ VolumePath = $dPeEsp; AccessPaths = @(); Extents = @([PSCustomObject]@{ DiskNumber = 15; Offset = 1MB }); PartitionNumber = 1; FileSystem = "FAT32"; FileSystemLabel = "EFI" },
+            [PSCustomObject]@{ VolumePath = $dPeWim; AccessPaths = @(); Extents = @([PSCustomObject]@{ DiskNumber = 15; Offset = 513MB }); PartitionNumber = 2; FileSystem = "NTFS"; FileSystemLabel = "PHOENIXPE" },
+            [PSCustomObject]@{ VolumePath = $dPeData; AccessPaths = @(); Extents = @([PSCustomObject]@{ DiskNumber = 15; Offset = 4609MB }); PartitionNumber = 3; FileSystem = "exFAT"; FileSystemLabel = "WORK" }
+        )
+        $savedSelfPath = $env:SELF_PATH
+        $savedStaged = $env:ONECLICK_STAGED
+        $env:SELF_PATH = "Z:\Tools\OneClick_USB_Boot.bat"
+        $env:ONECLICK_STAGED = "0"
+        try {
+            function Get-NativeDiskList {
+                if ($queryMode -eq "DiskPart") { throw "Mocked SetupAPI enumeration failure" }
+                foreach ($row in $diskRows) {
+                    [PSCustomObject]@{
+                        Number = $row[0]; BusType = $row[1]; FriendlyName = $row[2]; Size = 16GB
+                        IsOnline = $true; IsRemovable = $true; UsbAncestor = ($row[0] -in @(14, 15))
+                        PnpDeviceId = "SCSI\DISK&VEN_TEST&PROD_DEVICE"; WasPresentAtOsBoot = $true
+                    }
+                }
+            }
+
+            function Get-NativeDiskByNumber([int]$diskNumber) {
+                if ($diskNumber -ge 0) { throw "Mocked per-disk descriptor failure" }
+            }
+
+            function Get-NativeDiskLayout([int]$diskNumber) {
+                if ($queryMode -eq "DiskPart") { throw "Mocked layout IOCTL failure" }
+                [PSCustomObject]@{
+                    PartitionStyle = "GPT"
+                    Partitions = if ($diskNumber -eq 15) { $fixtureParts } else { @() }
+                }
+            }
+
+            function Get-NativeVolumeList {
+                if ($queryMode -eq "VolumeList") { throw "Mocked volume enumeration failure" }
+                $fixtureUsbVolumes
+            }
+
+            function Get-NativeVolumeForPath([string]$path) {
+                if ($path -eq "$env:SystemDrive\") {
+                    return [PSCustomObject]@{ Extents = @([PSCustomObject]@{ DiskNumber = 10 }, [PSCustomObject]@{ DiskNumber = 11 }) }
+                }
+                if ($path -eq $env:SELF_PATH) { return $fixtureUsbVolumes[2] }
+                if ($queryMode -eq "VolumeList" -and $path -eq "Z:\") { return $fixtureUsbVolumes[1] }
+            }
+
+            function Resolve-DosDeviceTarget([string]$dosDeviceName) {
+                if ($dosDeviceName -eq $dPeEsp) { return "\Device\HarddiskVolume151" }
+                if ($dosDeviceName -eq $dPeWim) { return "\Device\HarddiskVolume152" }
+            }
+
+            function Invoke-NativeOem([string]$fileName, [string]$arguments, [string]$stdinText) {
+                if ($fileName -ne "diskpart.exe" -or $arguments -or $queryMode -notin @("DiskPart", "VolumeList")) {
+                    throw "Unexpected native command during storage regression"
+                }
+                if ($stdinText -match "(?m)^list disk") {
+                    return [PSCustomObject]@{ ExitCode = 0; Lines = @($diskRows | ForEach-Object { "Disk $($_[0]) Online 16 GB 0 B *" }) }
+                }
+                if ($stdinText -notmatch "(?m)^select disk (\d+)") { throw "Missing mock disk selection" }
+                $diskIndex = [int]$matches[1]
+                if ($stdinText -match "(?m)^detail disk") {
+                    $row = $diskRows | Where-Object { $_[0] -eq $diskIndex } | Select-Object -First 1
+                    $diskDetail = @($row[2], "Disk ID: {55550000-0000-0000-0000-000000000000}", "Type: $($row[1])")
+                    if ($diskIndex -eq 10) { $diskDetail += "Boot Disk: Yes" }
+                    if ($diskIndex -eq 11) { $diskDetail += "Volume 9        SYSTEM       FAT32   Partition    512 MB  Healthy    System" }
+                    return [PSCustomObject]@{ ExitCode = 0; Lines = $diskDetail }
+                }
+                if ($diskIndex -ne 15) { throw "Read a protected disk layout during USB classification" }
+                if ($stdinText -match "(?m)^list partition") {
+                    return [PSCustomObject]@{ ExitCode = 0; Lines = @("Partition 1 System 512 MB 1 MB", "Partition 2 Primary 4 GB 513 MB", "Partition 3 Primary 8 GB 4609 MB") }
+                }
+                if ($stdinText -match "(?m)^select partition ([1-3])") {
+                    $part = $fixtureParts[[int]$matches[1] - 1]
+                    $partDetail = @(("Type: " + $part.GptType.Trim('{}')), ("Offset in Bytes: " + $part.Offset))
+                    if ($queryMode -eq "VolumeList" -and $part.PartitionNumber -eq 2) {
+                        $partDetail += "Volume 5     Z   PHOENIXPE    NTFS    Partition   4 GB  Healthy"
+                    }
+                    return [PSCustomObject]@{ ExitCode = 0; Lines = $partDetail }
+                }
+                throw "Unexpected DiskPart input"
+            }
+
+            foreach ($queryMode in @("Native", "DiskPart")) {
+                $storageInventory = Get-DiskInventory
+                $storageSplit = Get-ClassifiedDisks $false $storageInventory
+                $selfDisk = Get-SelfHostLocationInfo $storageInventory
+                $storageUsb = (Get-PhysicalUsbInfo $storageSplit.UsbDisks $storageSplit.InternalDisks $false $storageInventory).PhysicalUsbList
+                $normalizedParts = @(Get-DiskPartitionsNormalized 15 $storageInventory)
+
+                Assert-Eq $storageSplit.UsedFallback ($queryMode -eq "DiskPart") "$queryMode records storage fallback status"
+                Assert-Eq ($storageSplit.UsbDisks.Number -join ",") "15" "$queryMode selects the UASP USB and excludes OS, system, VMD, SATA, VHDX and NVMe disks"
+                Assert-Eq ($storageSplit.InternalDisks.Number -join ",") "10,11,12,13,14,16" "$queryMode preserves internal-disk exclusions"
+                Assert-Eq $selfDisk.DiskNumber 15 "$queryMode resolves the disk hosting the script"
+                Assert-Eq $storageUsb[0].IsSelfHostUsb $true "$queryMode preserves self-host USB identification"
+                Assert-Eq $normalizedParts[0].Offset 1MB "$queryMode maps the hidden partition by its byte offset"
+                Assert-Eq $normalizedParts[0].IsEsp $true "$queryMode preserves the GPT ESP type"
+                Assert-Eq $normalizedParts[0].FileSystem "FAT32" "$queryMode reads the filesystem of the letterless volume"
+                Assert-Eq $storageUsb[0].BestBootPartNum 1 "$queryMode prioritizes the hidden FAT32 ESP"
+                Assert-Eq $storageUsb[0].BestBootDevice 'partition=\Device\HarddiskVolume151' "$queryMode selects the hidden volume's NT device"
+                Assert-Eq $storageUsb[0].IsBootable $true "$queryMode finds the EFI loader and WinPE payload"
+                Assert-Eq $storageUsb[0].IsMultiBoot $false "$queryMode recognizes one ESP plus one WinPE payload"
+            }
+            $queryMode = "VolumeList"
+            $storageInventory = Get-DiskInventory
+            $normalizedParts = @(Get-DiskPartitionsNormalized 15 $storageInventory)
+            Assert-Eq $storageInventory.UsedFallback $true "Failed volume enumeration uses DiskPart mount metadata"
+            Assert-Eq $normalizedParts[0].Guid $fixtureParts[0].Guid "Volume fallback preserves the native partition GUID"
+            Assert-Eq $normalizedParts[1].DriveLetter "Z" "Volume fallback resolves the mounted payload"
+            Assert-Eq $normalizedParts[1].FileSystem "NTFS" "Volume fallback keeps native filesystem metadata"
+            Assert-Eq $blockedCalls.Count 0 "Neither storage backend calls a CIM-backed cmdlet"
+        } finally {
+            $env:SELF_PATH = $savedSelfPath
+            $env:ONECLICK_STAGED = $savedStaged
+        }
+    }
+
     # 3. Complete 4-Rule Decision Matrix Verification
     # --------------------------------------------------------------------------
     Write-Host "`n=== 3. 4-Rule Decision Matrix ===" -ForegroundColor Cyan

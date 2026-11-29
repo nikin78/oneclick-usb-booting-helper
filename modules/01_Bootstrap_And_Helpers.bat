@@ -290,7 +290,7 @@ function Test-StorageCmdletsAvailable {
 }
 
 # Resolve drive letter and physical disk number hosting SELF_PATH (critical when running from data partition of a multi-partition USB)
-function Get-SelfHostLocationInfo {
+function Get-SelfHostLocationInfo($inventory = $null) {
  $p = [string]$env:SELF_PATH
  $drvLtr = ""
  $diskNum = -1
@@ -300,13 +300,12 @@ function Get-SelfHostLocationInfo {
    $rt = [System.IO.Path]::GetPathRoot($p)
    if ($rt -and $rt -match "^([A-Za-z]):") {
     $drvLtr = $matches[1].ToUpper()
-    if (Test-StorageCmdletsAvailable) {
-     $sp = Get-Partition -DriveLetter $drvLtr -ErrorAction SilentlyContinue | Select-Object -First 1
-     if ($sp -and $null -ne $sp.DiskNumber) {
-      $diskNum = [int]$sp.DiskNumber
-      $sd = Get-Disk -Number $diskNum -ErrorAction SilentlyContinue | Select-Object -First 1
-      if ($sd) { $busType = [string]$sd.BusType }
-     }
+    if (-not $inventory) { $inventory = Get-DiskInventory }
+    $physicalNumbers = @(Get-DiskNumbersForPath $p $inventory)
+    if ($physicalNumbers.Count -eq 1) {
+     $diskNum = [int]$physicalNumbers[0]
+     $disk = $inventory.Disks | Where-Object Number -eq $diskNum | Select-Object -First 1
+     if ($disk) { $busType = [string]$disk.BusType }
     }
    }
   } catch {}

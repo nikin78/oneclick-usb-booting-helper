@@ -263,7 +263,7 @@ function Get-PartitionEfiSignStatus([string]$rootPath, [string]$efiRelPath, [boo
  return $mainSign
 }
 
-function Get-PhysicalUsbInfo([array]$usbDisks, [array]$internalDisks = @(), [bool]$probeHiddenCandidates = $true) {
+function Get-PhysicalUsbInfo([array]$usbDisks, [array]$internalDisks = @(), [bool]$probeHiddenCandidates = $true, $inventory = $null) {
  $rawUsbItems = @()
  $usbDrivePatterns = @()
  $usbStrictModelPatterns = @()
@@ -272,7 +272,7 @@ function Get-PhysicalUsbInfo([array]$usbDisks, [array]$internalDisks = @(), [boo
  $anyDirectBootUsb = $false
  $anyVentoy = $false
  $anyUefiNtfs = $false
- $selfLoc = if (Get-Command Get-SelfHostLocationInfo -ErrorAction SilentlyContinue) { Get-SelfHostLocationInfo } else { [PSCustomObject]@{ DiskNumber = -1; DriveLetter = "" } }
+ $selfLoc = Get-SelfHostLocationInfo $inventory
 
  $internalWords = @{}
  foreach ($idisk in $internalDisks) {
@@ -285,13 +285,14 @@ function Get-PhysicalUsbInfo([array]$usbDisks, [array]$internalDisks = @(), [boo
  }
 
  $genericNoiseRe = "^(?i)(USB|SSD|HDD|Disk|Drive|Device|General|Generic|Flash|Storage|Media|Mass|UFD|SCSI|SATA|NVMe|PCIE|ATA|Realtek|Pro|Plus|Max|Mini|Ultra|Extreme|Evo|Basic|Portable|External|Pocket|Shield|Gaming|Super|Speed|Dual|Type|TypeC|Corp|Inc|Ltd|Tech|3\.0|2\.0|3\.1|3\.2|3\.2Gen1|3\.2Gen2|Gen1|Gen2|Gen3|Gen4|\d+(\.\d+)?|\d+\s*[KMGT]B|\d+G)$"
- $hasStorage = Test-StorageCmdletsAvailable
-
  foreach ($disk in $usbDisks) {
   $dNum = [int]$disk.Number
   $sizeGB = [math]::Round($disk.Size / 1GB, 1)
   $hasMockParts = ($null -ne $disk.PSObject.Properties["MockPartitions"] -and $null -ne $disk.MockPartitions)
-  $parts = if ($hasMockParts) { @($disk.MockPartitions | Sort-Object PartitionNumber) } elseif ($hasStorage) { @(Get-Partition -DiskNumber $dNum -ErrorAction SilentlyContinue | Sort-Object PartitionNumber) } else { @() }
+  $parts = if ($hasMockParts) { @($disk.MockPartitions | Sort-Object PartitionNumber) } else {
+   if (-not $inventory) { $inventory = Get-DiskInventory }
+   @(Get-DiskPartitionsNormalized $dNum $inventory)
+  }
   $drvLetters = @()
   $mountedLettersOnly = @()
   $diskDevPatterns = @()
@@ -376,49 +377,23 @@ function Get-PhysicalUsbInfo([array]$usbDisks, [array]$internalDisks = @(), [boo
 
    $pNum = [int]$p.PartitionNumber
    $pLtr = if ($p.DriveLetter -and ([string]$p.DriveLetter).Trim([char]0).Trim() -match '^([A-Za-z])$') { $matches[1].ToUpper() } else { "" }
-   if ($pLtr -and $selfLoc.DriveLetter -and $pLtr -eq $selfLoc.DriveLetter) { $isSelfUsb = $true }
+   if ($selfLoc.DiskNumber -lt 0 -and $pLtr -and $pLtr -eq $selfLoc.DriveLetter) { $isSelfUsb = $true }
 
    $partDevPats = @(Get-PartitionDevicePatterns $p)
    $usbDrivePatterns += $partDevPats
    $diskDevPatterns += $partDevPats
    $usbPartPatterns += "(?:Partition|Part)\s+$pNum\b"
 
-   $vol = if ($hasMockParts) { $null } else { Get-Volume -Partition $p -ErrorAction SilentlyContinue }
-   $fs = if ($p.PSObject.Properties["MockFileSystem"] -and $p.MockFileSystem) { [string]$p.MockFileSystem } elseif ($vol -and $vol.FileSystem) { [string]$vol.FileSystem } else { "" }
-   $volLabel = if ($p.PSObject.Properties["MockLabel"] -and $p.MockLabel) { ([string]$p.MockLabel).Trim() } elseif ($vol -and $vol.FileSystemLabel) { ([string]$vol.FileSystemLabel).Trim() } else { "" }
-
-   $volGuidPath = ""
-   $ntVolDev = if ($p.PSObject.Properties["MockNtDevice"] -and $p.MockNtDevice) { [string]$p.MockNtDevice } else { "" }
-   if ($pLtr -and -not $ntVolDev -and -not $hasMockParts) {
-    $ntFromL = Resolve-DosDeviceTarget "$($pLtr):"
-    if ($ntFromL) { $ntVolDev = "partition=" + $ntFromL }
-   }
-   if ($p.AccessPaths) {
-    foreach ($ap in @($p.AccessPaths)) {
-     $apStr = ([string]$ap).Trim()
-     if ($apStr -match '^\\\\\?\\(Volume\{[^\}]+\})\\?$') {
-      $volGuidPath = $apStr.TrimEnd('\') + "\"
-      if (-not $ntVolDev -and -not $hasMockParts) {
-       $ntResolved = Resolve-DosDeviceTarget $matches[1]
-       if ($ntResolved) { $ntVolDev = "partition=" + $ntResolved }
-      }
-      break
-     }
-    }
-   }
+   $fs = if ($hasMockParts) { [string]$p.MockFileSystem } else { [string]$p.FileSystem }
+   $volLabel = if ($hasMockParts) { ([string]$p.MockLabel).Trim() } else { ([string]$p.FileSystemLabel).Trim() }
+   $volGuidPath = [string]$p.VolumePath
+   $ntVolDev = if ($hasMockParts) { [string]$p.MockNtDevice } elseif ($p.NtDevice) { "partition=" + $p.NtDevice } else { "" }
    if ($ntVolDev) {
     $usbDrivePatterns += $ntVolDev
     $diskDevPatterns += $ntVolDev
     if ($partDevPats -notcontains $ntVolDev) { $partDevPats += $ntVolDev }
    }
 
-   if ($pLtr -and -not $volLabel -and -not $hasMockParts) {
-    try {
-     $di = New-Object System.IO.DriveInfo ($pLtr)
-     if ($di.IsReady -and $di.VolumeLabel) { $volLabel = $di.VolumeLabel.Trim() }
-     if ($di.IsReady -and -not $fs -and $di.DriveFormat) { $fs = $di.DriveFormat }
-    } catch {}
-   }
    if (-not $fs -and -not $pLtr -and -not $hasMockParts -and $p.PSObject.Properties["Offset"] -and $null -ne $p.Offset) {
     $fs = Get-RawPartitionFsHint $dNum ([int64]$p.Offset)
    }
@@ -432,7 +407,7 @@ function Get-PhysicalUsbInfo([array]$usbDisks, [array]$internalDisks = @(), [boo
    $isTrueFatFs = ($fs -match "^(?i)(FAT|FAT12|FAT16|FAT32)$")
    $isBootLabel = ($volLabel -match "(?i)^(VTOYEFI|VENTOY|UEFI_NTFS|PHOENIXPE.*|WINPE.*|ESD-USB|ESD-ISO|HBCD_PE|EFI|BOOT)$")
 
-   $probeRoot = if ($p.PSObject.Properties["MockProbeRoot"] -and $p.MockProbeRoot) { [string]$p.MockProbeRoot } elseif ($pLtr -and -not $hasMockParts) { "$($pLtr):\" } elseif ($volGuidPath -and -not $hasMockParts) { $volGuidPath } else { "" }
+   $probeRoot = if ($p.PSObject.Properties["MockProbeRoot"] -and $p.MockProbeRoot) { [string]$p.MockProbeRoot } elseif ($pLtr -and -not $hasMockParts) { "$($pLtr):\" } elseif ($volGuidPath -and -not $hasMockParts -and (Test-FsEntryExists $volGuidPath)) { $volGuidPath } else { "" }
    $efiRelPath = if ($probeRoot) { Find-BestEfiBinaryOnRoot $probeRoot } else { "" }
    $hasOsPayload = if ($probeRoot) { Test-BootableOsPayloadOnRoot $probeRoot } else { $false }
    $hasLegFiles = if ($probeRoot) { Test-LegacyBootOnRoot $probeRoot } else { $false }
@@ -1035,8 +1010,8 @@ function Invoke-DirectUsbEfiBootSetup($usbDiskItem, [bool]$allowNonFatFallback =
     if ([int]$cpn -gt 0 -and -not $partsToProbe.Contains([int]$cpn)) { [void]$partsToProbe.Add([int]$cpn) }
    }
   }
-  if ($partsToProbe.Count -eq 0 -and (Test-StorageCmdletsAvailable)) {
-   foreach ($up in @(Get-Partition -DiskNumber $diskNum -ErrorAction SilentlyContinue | Where-Object { -not $_.DriveLetter -and [int64]$_.Size -gt 0 })) {
+  if ($partsToProbe.Count -eq 0) {
+   foreach ($up in @(Get-DiskPartitionsNormalized $diskNum | Where-Object { -not $_.DriveLetter -and $_.GptType -ne $script:GptMsrGuid -and $_.Size -gt 0 })) {
     [void]$partsToProbe.Add([int]$up.PartitionNumber)
    }
   }
@@ -1259,7 +1234,8 @@ function Get-UsbBootFullSnapshot([bool]$probeHidden = $true) {
  $entries = @(Parse-BcdFirmwareLines $bcdOutput)
 
  $isWinPE = ([string]$env:SystemDrive -ieq "X:")
- $diskSplit = Get-ClassifiedDisks $isWinPE
+ $inventory = Get-DiskInventory
+ $diskSplit = Get-ClassifiedDisks $isWinPE $inventory
  $usbDisks = @($diskSplit.UsbDisks)
  $internalDisks = @($diskSplit.InternalDisks)
 
@@ -1277,14 +1253,13 @@ function Get-UsbBootFullSnapshot([bool]$probeHidden = $true) {
    }
   }
  }
- $internalDiskNums = @($internalDisks | Select-Object -ExpandProperty Number)
- if ($internalDiskNums.Count -gt 0 -and (Test-StorageCmdletsAvailable)) {
-  foreach ($ip in @(Get-Partition -DiskNumber $internalDiskNums -ErrorAction SilentlyContinue)) {
-   $internalDrivePatterns += @(Get-PartitionDevicePatterns $ip)
+ foreach ($disk in $internalDisks) {
+  foreach ($part in @(Get-DiskPartitionsNormalized $disk.Number $inventory)) {
+   $internalDrivePatterns += @(Get-PartitionDevicePatterns $part)
   }
  }
 
- $usbInfo = Get-PhysicalUsbInfo $usbDisks $internalDisks $probeHidden
+ $usbInfo = Get-PhysicalUsbInfo $usbDisks $internalDisks $probeHidden $inventory
  $matchedEntries = @()
  if ($usbDisks.Count -gt 0) {
   $bootOnlyUsbs = @($usbInfo.PhysicalUsbList | Where-Object { $_.IsBootable })
