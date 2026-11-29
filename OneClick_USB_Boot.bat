@@ -43,9 +43,9 @@ function U([string]$str) {
 }
 
 $ErrorActionPreference = "Continue"
-$script:ToolVersion = "1.0.1"
+$script:ToolVersion = "1.0.2"
 $script:BuildDate = "2026-11-30"
-$script:BuildCommit = "764d7da"
+$script:BuildCommit = "b032c08"
 $script:FirmwareEntryLabel = "OneClick USB Boot"
 $script:GptEfiGuid = "{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}"
 $script:GptRecoveryGuid = "{de94bba4-06d1-4d40-a16a-bfd50179d6ac}"
