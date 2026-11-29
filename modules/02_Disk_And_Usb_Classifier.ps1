@@ -849,8 +849,8 @@ function Get-DiskInventory {
    PnpDeviceId = [string]$disk.PnpDeviceId
    ContainerId = [string]$disk.ContainerId
    UsbAncestor = [bool]$disk.UsbAncestor
-   ArrivalState = if ($disk.ArrivalState) { [string]$disk.ArrivalState } else { "Unknown" }
-   WasPresentAtOsBoot = ($disk.ArrivalState -eq "AtBoot")
+   ArrivalState = if ($disk.PSObject.Properties["ArrivalState"] -and $disk.ArrivalState) { [string]$disk.ArrivalState } else { "Unknown" }
+   WasPresentAtOsBoot = ($disk.PSObject.Properties["ArrivalState"] -and $disk.ArrivalState -eq "AtBoot")
    IsRemovable = [bool]$disk.IsRemovable
    IsReadOnly = [bool]$disk.IsReadOnly
    IsOnline = [bool]$disk.IsOnline
@@ -1002,15 +1002,15 @@ function Get-DiskPartitionsNormalized([int]$diskNum, $inventory = $null) {
    $driveRoot = $volume.AccessPaths | Where-Object { $_ -match "^[A-Za-z]:\\$" } | Select-Object -First 1
    if ($driveRoot) { $letter = $driveRoot.Substring(0, 1).ToUpperInvariant() }
   }
-  $volPath = [string]$volume.VolumePath
+  $volPath = if ($volume) { [string]$volume.VolumePath } else { "" }
   $paths = @()
   if ($volPath) { $paths += $volPath }
   if ($volume) { $paths += $volume.AccessPaths }
   if ($letter -and ($paths -notcontains "${letter}:\")) { $paths += "${letter}:\" }
   $ntName = if ($volPath) { Resolve-DosDeviceTarget $volPath } else { "" }
   if (-not $ntName -and $letter) { $ntName = Resolve-DosDeviceTarget "${letter}:" }
-  $fileSystem = [string]$volume.FileSystem
-  $fileSystemLabel = [string]$volume.FileSystemLabel
+  $fileSystem = if ($volume) { [string]$volume.FileSystem } else { "" }
+  $fileSystemLabel = if ($volume) { [string]$volume.FileSystemLabel } else { "" }
   if ($letter -and (-not $fileSystem -or -not $fileSystemLabel)) {
    try {
     $drive = New-Object System.IO.DriveInfo $letter
@@ -1260,7 +1260,7 @@ function Invoke-WithEspMount([int]$diskNum, [int]$partNum, [string]$existingLett
  $workDrv = ""
  $tempMounted = $false
  if ($existingLetter) {
-  if (Test-Path "$($existingLetter):\") {
+  if ($existingLetter -match "^[A-Za-z]$" -and (Test-Path "$($existingLetter):\")) {
    $workDrv = $existingLetter
   } else {
    return "MOUNT_FAIL"
@@ -1270,13 +1270,16 @@ function Invoke-WithEspMount([int]$diskNum, [int]$partNum, [string]$existingLett
   $candidates = @("W","V","U","T","S","R","Q","P","O","N","M","Z")
   foreach ($l in $candidates) {
    if ($busy.ContainsKey($l) -or (Test-Path "$($l):\")) { continue }
-   $dpScript = "select disk $diskNum`r`nselect part $partNum`r`nassign letter=$l`r`nexit`r`n"
+   $dpScript = "select disk $diskNum`r`nselect part $partNum`r`nassign letter=$l`r`ndetail partition`r`nexit`r`n"
    $dpAssign = Invoke-NativeOem "diskpart.exe" "" $dpScript
    if ($dpAssign.ExitCode -ne 0) { continue }
+   $assignment = Parse-DiskpartDetailPartition $dpAssign.Lines
    $mountedOk = $false
-   for ($w = 0; $w -lt 8; $w++) {
-    if (Test-Path "$($l):\") { $mountedOk = $true; break }
-    Start-Sleep -Milliseconds 150
+   if ($assignment.DriveLetter -eq $l) {
+    for ($w = 0; $w -lt 8; $w++) {
+     if (Test-Path "$($l):\") { $mountedOk = $true; break }
+     Start-Sleep -Milliseconds 150
+    }
    }
    if ($mountedOk) {
     $workDrv = $l
@@ -1285,7 +1288,6 @@ function Invoke-WithEspMount([int]$diskNum, [int]$partNum, [string]$existingLett
    } else {
     $dpUndo = "select disk $diskNum`r`nselect part $partNum`r`nremove letter=$l`r`nexit`r`n"
     $null = Invoke-NativeOem "diskpart.exe" "" $dpUndo
-    if (Test-Path "$($l):\") { $null = Invoke-NativeOem "mountvol.exe" "$($l): /d" }
    }
   }
  }
@@ -1297,9 +1299,6 @@ function Invoke-WithEspMount([int]$diskNum, [int]$partNum, [string]$existingLett
   if ($tempMounted) {
    $dpClean = "select disk $diskNum`r`nselect part $partNum`r`nremove letter=$workDrv`r`nexit`r`n"
    $null = Invoke-NativeOem "diskpart.exe" "" $dpClean
-   if (Test-Path "$($workDrv):\") {
-    $null = Invoke-NativeOem "mountvol.exe" "$($workDrv): /d"
-   }
   }
  }
  return $res

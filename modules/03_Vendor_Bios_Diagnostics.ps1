@@ -11,11 +11,12 @@ function Resolve-HospitalModelProfile([string]$vendor, [string]$hintVendor, [str
   $assetYear = if ($yy -le 40) { 2000 + $yy } else { 1900 + $yy }
   $assetCode = $matches[2].ToUpper()
  }
+ $h3Legacy = ($assetCode -eq "H3" -and $assetYear -in @(2013, 2014) -and $cpuName -match "\b(?:i5-3470|i7-3770)\b")
+ $h3Modern = ($assetCode -eq "H3" -and $assetYear -eq 2024 -and $cpuName -match "\bi5-13500\b")
  $effVendor = if ($vendor -ne "Standard") { $vendor } elseif ($hintVendor -ne "Standard") { $hintVendor } else { "" }
  if (-not $effVendor -and $assetCode) {
   if ($assetCode -in @("S3","S4","S5","S8","S9","NS")) { $effVendor = "Samsung" }
-  elseif ($assetCode -in @("H1","H2","H4","HS","H6","HD","H8","H9","HB","HC","HE","NH")) { $effVendor = "HP" }
-  elseif ($assetCode -eq "H3" -and ($assetYear -le 0 -or $assetYear -le 2015 -or $assetYear -ge 2023)) { $effVendor = "HP" }
+  elseif ($assetCode -in @("H1","H2","H4","HS","H6","H8","H9","HB","HC","HE","NH") -or $h3Legacy -or $h3Modern) { $effVendor = "HP" }
   elseif ($assetCode -in @("D1","D4","D7","D8","DP","DC","ND")) { $effVendor = "Dell" }
   elseif ($assetCode -in @("L6","L7","NL")) { $effVendor = "LG" }
  }
@@ -27,15 +28,23 @@ function Resolve-HospitalModelProfile([string]$vendor, [string]$hintVendor, [str
  if ($effVendor -eq "Samsung") {
   if ($modelName -match "(?i)DB400T9A|DM500T9A" -or $assetCode -eq "S9" -or $cpuName -match "i[3579]-9\d{3}") {
    $genFamily = "SAMSUNG_DB400T"
-   if ($isGenericModel) { $resolvedModel = "Samsung DB400T9A (S9)" }
+   if ($isGenericModel -and $assetCode -eq "S9") { $resolvedModel = "Samsung Desktop (S9)" }
   } elseif ($modelName -match "(?i)DB400T8A|DB400T7B|DM500T8A" -or $assetCode -eq "S8" -or $cpuName -match "i[3579]-8\d{3}") {
    $genFamily = "SAMSUNG_DB400T"
-   if ($isGenericModel) { $resolvedModel = "Samsung DB400T8A (S8)" }
-  } elseif ($assetCode -in @("S3","S4","S5") -or $cpuName -match "i[357]-(650|2\d{3})") {
+   if ($isGenericModel -and $assetCode -eq "S8") { $resolvedModel = "Samsung Desktop (S8)" }
+  } elseif ($assetCode -in @("S3","S4","S5") -or $cpuName -match "i[357]-(650|2\d{3})\b") {
    $genFamily = "SAMSUNG_LEGACY"
    if ($isGenericModel) { $resolvedModel = "Samsung Desktop (" + $(if ($assetCode) { $assetCode } else { "Legacy" }) + ")" }
   } else {
    $genFamily = "SAMSUNG_DB400T"
+  }
+ } elseif ($effVendor -eq "HP" -and $assetCode -eq "H3" -and $isGenericModel) {
+  if ($h3Legacy) {
+   $genFamily = "HP_PRODESK_G1_G5"
+   $resolvedModel = "HP Compaq Pro 6300"
+  } elseif ($h3Modern) {
+   $genFamily = "HP_G8_G9"
+   $resolvedModel = "HP Elite Tower 800 G9"
   }
  } elseif ($effVendor -eq "HP") {
   $isModernCpu = ($cpuName -match "i[3579]-1[0-4]\d{3}|Core\s*(\(TM\)\s*)?Ultra|Core\s+[3579]\s+\d{3}|Ryzen\s+[3579]\s+(?:PRO\s+)?[4-9]\d{3}")
@@ -45,7 +54,9 @@ function Resolve-HospitalModelProfile([string]$vendor, [string]$hintVendor, [str
       ((-not $isLegacyOrProDeskCpu) -and ($assetCode -in @("H1","H2","HB","HC","HE") -or ($assetCode -eq "H3" -and $assetYear -ge 2022)))) {
    $genFamily = "HP_G8_G9"
    if ($isGenericModel) {
-    $resolvedModel = if ($cpuName -match "i[3579]-10\d{3}") {
+    $resolvedModel = if ($assetCode -eq "H1" -or ($assetCode -eq "H2" -and $assetYear -lt 2024)) {
+     "HP Desktop ($assetCode)"
+    } elseif ($cpuName -match "i[3579]-10\d{3}") {
      "HP EliteDesk 800 G6"
     } elseif ($cpuName -match "i[3579]-1[2-4]\d{3}|Core\s*(\(TM\)\s*)?Ultra" -or ($assetCode -in @("H2","H3") -and $assetYear -ge 2024)) {
      "HP Elite Tower 800 G9"
@@ -59,12 +70,11 @@ function Resolve-HospitalModelProfile([string]$vendor, [string]$hintVendor, [str
    $genFamily = "HP_PRODESK_G1_G5"
    if ($isGenericModel) {
     $resolvedModel = switch ($assetCode) {
-     "H8" { "HP ProDesk 600 G3" }
+     "H8" { if ($cpuName -match "\bi5-7500\b") { "HP ProDesk 600 G3" } else { "HP ProDesk 600 (H8, G2/G3)" } }
      "H6" { "HP ProDesk 600 G2" }
      "HD" { "HP ProDesk 600 G2 DM" }
      "H4" { "HP ProDesk 600 G1" }
      "HS" { "HP ProDesk 600 G1" }
-     "H3" { "HP Compaq Pro 6300" }
      default { "HP ProDesk Desktop" }
     }
    }
@@ -74,11 +84,11 @@ function Resolve-HospitalModelProfile([string]$vendor, [string]$hintVendor, [str
       $assetCode -in @("D8","DP") -or $cpuName -match "i[3579]-1[0-4]\d{3}|Core\s*(\(TM\)\s*)?Ultra") {
    $genFamily = "DELL_MODERN"
    if ($isGenericModel) {
-    $resolvedModel = if ($assetCode -eq "DP") { "Dell Precision Tower (DP)" } else { "Dell OptiPlex / Pro Tower (D8)" }
+    $resolvedModel = if ($assetCode -eq "DP") { "Dell Precision Tower (DP)" } elseif ($assetCode -eq "D8") { "Dell Desktop (D8)" } else { "Dell Desktop" }
    }
   } elseif ($modelName -match "(?i)OptiPlex\s*(3070|5070|7070|3060|5060|7060|3050|5050|7050|3040|5040|7040)" -or $assetCode -eq "D1" -or $cpuName -match "i[3579]-[6-9]\d{3}") {
    $genFamily = "DELL_OPTIPLEX_70"
-   if ($isGenericModel) { $resolvedModel = "Dell OptiPlex 3070/5070/7070 (D1)" }
+   if ($isGenericModel) { $resolvedModel = if ($assetCode -eq "D1") { "Dell Desktop (D1)" } else { "Dell Desktop" } }
   }
  }
 
@@ -147,27 +157,30 @@ function Get-SmbiosSystemInfo {
 
 function Get-SystemInfo {
  $smbios = Get-SmbiosSystemInfo
- $rb = $null
+ $rb = @{}
  $cpuName = ""
- try { $rb = Get-ItemProperty -Path "HKLM:\HARDWARE\DESCRIPTION\System\BIOS" -ErrorAction Stop } catch {}
+ try {
+  $registryBios = Get-ItemProperty -Path "HKLM:\HARDWARE\DESCRIPTION\System\BIOS" -ErrorAction Stop
+  foreach ($property in $registryBios.PSObject.Properties) { $rb[$property.Name] = $property.Value }
+ } catch {}
  try {
   $cpu = Get-ItemProperty -LiteralPath "HKLM:\HARDWARE\DESCRIPTION\System\CentralProcessor\0" -Name ProcessorNameString -ErrorAction Stop
   $cpuName = ([string]$cpu.ProcessorNameString).Trim()
  } catch {}
 
  $vendorCandidates = @(
-  $rb.SystemManufacturer, $smbios.SystemManufacturer,
-  $rb.BaseBoardManufacturer, $smbios.BaseBoardManufacturer,
-  $rb.BIOSVendor, $smbios.BIOSVendor
+  $rb["SystemManufacturer"], $smbios["SystemManufacturer"],
+  $rb["BaseBoardManufacturer"], $smbios["BaseBoardManufacturer"],
+  $rb["BIOSVendor"], $smbios["BIOSVendor"]
  )
  $rawVendor = (($vendorCandidates | Where-Object { $_ } | Select-Object -Unique) -join " ").Trim()
 
  $placeholderRe = "^(?i)(System Product Name|To be filled.*|Default string|All Series|Not Specified|None|OEM|Desktop|Samsung Desktop System|HP Desktop|Dell System|Standard PC.*)$"
  $modelCandidates = @(
-  $rb.SystemProductName, $smbios.SystemProductName,
-  $rb.SystemVersion, $smbios.SystemVersion,
-  $rb.SystemFamily, $smbios.SystemFamily,
-  $rb.BaseBoardProduct, $smbios.BaseBoardProduct
+  $rb["SystemProductName"], $smbios["SystemProductName"],
+  $rb["SystemVersion"], $smbios["SystemVersion"],
+  $rb["SystemFamily"], $smbios["SystemFamily"],
+  $rb["BaseBoardProduct"], $smbios["BaseBoardProduct"]
  )
  $modelName = "Desktop PC"
  foreach ($mc in $modelCandidates) {
@@ -291,7 +304,7 @@ function Get-SystemInfo {
   GenFamily = $hospProf.GenFamily
   CpuName = $cpuName
   RawVendor = $rawVendor
-  BiosVersion = if ($rb.BIOSVersion) { [string]$rb.BIOSVersion } else { [string]$smbios.BIOSVersion }
+  BiosVersion = if ($rb["BIOSVersion"]) { [string]$rb["BIOSVersion"] } else { [string]$smbios["BIOSVersion"] }
   BiosHint = $vendorBiosHint
   BiosGuideShort = $biosGuideShort
   BootMenuKey = $bootMenuKey
@@ -301,26 +314,29 @@ function Get-SystemInfo {
  }
 }
 
+function Get-NativeFirmwareMode {
+ Initialize-NativeHelpers
+ if ($script:NativeHelperType) {
+  try {
+   $firmwareType = [uint32]0
+   if ($script:NativeHelperType::GetFirmwareType([ref]$firmwareType)) {
+    if ($firmwareType -eq 2) { return "UEFI" }
+    if ($firmwareType -eq 1) { return "Legacy" }
+   }
+  } catch {}
+ }
+ return "Unknown"
+}
+
 # Cross-verify UEFI vs Legacy boot mode AND WinRE Advanced Boot Menu availability
 function Get-BootModeDiagnostics($inventory = $null) {
- $apiSignal = "Unknown"
+ $apiSignal = Get-NativeFirmwareMode
  $bcdSignal = "Unknown"
  $regSignal = "Unknown"
  $diskSignal = "Unknown"
  $hasRecoverySeq = $false
  $recoveryDisabled = $false
  $signals = New-Object System.Collections.ArrayList
-
- Initialize-NativeHelpers
- if ($script:NativeHelperType) {
-  try {
-   $firmwareType = [uint32]0
-   if ($script:NativeHelperType::GetFirmwareType([ref]$firmwareType)) {
-    if ($firmwareType -eq 2) { $apiSignal = "UEFI" }
-    elseif ($firmwareType -eq 1) { $apiSignal = "Legacy" }
-   }
-  } catch {}
- }
  [void]$signals.Add(("GetFirmwareType = " + $apiSignal))
 
  $res = Invoke-NativeOem "bcdedit.exe" "/enum {current}"
@@ -345,7 +361,7 @@ function Get-BootModeDiagnostics($inventory = $null) {
  $reagentEnabled = $false
  $reagentDisabled = $false
  try {
-  $reXmlPath = Join-Path $env:SystemRoot "System32\Recovery\ReAgent.xml"
+  $reXmlPath = Join-Path (Get-NativeSystemDirectory) "Recovery\ReAgent.xml"
   if (Test-Path -LiteralPath $reXmlPath) {
    $reXml = New-Object System.Xml.XmlDocument
    $reXml.XmlResolver = $null
@@ -757,7 +773,10 @@ function Resolve-SecureBootCrossCheck([string]$apiSignal, [string]$regSignal, [b
 
  $state = "Unknown"
  $confidence = "Unverifiable"
- if ($onCount -gt 0 -and $offCount -gt 0) {
+ if ($isLegacyMode -and $apiSignal -ne "On") {
+  $state = "Off"
+  $confidence = "LegacyNotSupported"
+ } elseif ($onCount -gt 0 -and $offCount -gt 0) {
   $state = "Conflict"
   $confidence = "Conflict"
  } elseif ($onCount -gt 0) {
@@ -766,9 +785,6 @@ function Resolve-SecureBootCrossCheck([string]$apiSignal, [string]$regSignal, [b
  } elseif ($offCount -gt 0) {
   $state = "Off"
   $confidence = if ($offCount -ge 2) { "CrossConfirmed" } else { "SingleSource" }
- } elseif ($isLegacyMode) {
-  $state = "Off"
-  $confidence = "LegacyNotSupported"
  }
 
  return [PSCustomObject]@{
@@ -845,6 +861,7 @@ function Resolve-BiosCrossCheckVerdict(
 }
 
 function Get-BiosDiagnostics($sysInfo, [array]$usbDisks, [array]$bcdEntries, [int]$matchedNvramCount = -1, [bool]$firmwareEnumOk = $true, $inventory = $null) {
+ if ($null -eq $usbDisks) { $usbDisks = @() }
  $vendor = $sysInfo.Vendor
  $koBootMgr = U "Windows \uBD80\uD305 \uAD00\uB9AC\uC790"
  $unknownDevRe = "^(?i)(unknown|" + (U "\uC54C\s*\uC218\s*\uC5C6\uC74C") + ")(\s|$)"

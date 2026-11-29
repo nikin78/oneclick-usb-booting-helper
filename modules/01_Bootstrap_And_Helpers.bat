@@ -20,7 +20,7 @@ if %errorlevel% equ 0 goto :RUN_ELEVATED
 fltmc >nul 2>&1
 if %errorlevel% equ 0 goto :RUN_ELEVATED
 
-"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -Command "$p=$env:SELF_PATH;$a1=[string]$env:SELF_ARG1;$a2=[string]$env:SELF_ARG2;$a3=[string]$env:SELF_ARG3;$a4=[string]$env:SELF_ARG4;$noP=@($a1,$a2,$a3,$a4)|Where-Object{$_ -match '^(?i)(--no-pause|/no-pause|--nopause|/nopause)$'};$staged=$null;try{$isNet=$p.StartsWith('\\');if(-not $isNet){try{$rt=[IO.Path]::GetPathRoot($p);if($rt -and ([IO.DriveInfo]$rt).DriveType -eq 'Network'){$isNet=$true}}catch{}};$target=$p;if($isNet){$bytes=[IO.File]::ReadAllBytes($p);$dirs=@($env:TEMP,(Join-Path $env:LOCALAPPDATA 'Temp'),(Join-Path $env:PUBLIC 'Documents'))|Where-Object{$_ -and (Test-Path -LiteralPath $_)};foreach($d in $dirs){try{$rt2=[IO.Path]::GetPathRoot($d);if($rt2 -and ([IO.DriveInfo]$rt2).DriveType -eq 'Network'){continue};$cand=Join-Path $d ('OneClick_USB_Stage_'+[guid]::NewGuid().ToString('N')+'.tmp');[IO.File]::WriteAllBytes($cand,$bytes);$staged=$cand;break}catch{}};if(-not $staged){throw 'Cannot stage script from network share to a local temp folder.'};$target=$staged};$q=[string][char]39;$eT=$target.Replace($q,$q+$q);$eO=$p.Replace($q,$q+$q);$e1=$a1.Replace($q,$q+$q);$e2=$a2.Replace($q,$q+$q);$e3=$a3.Replace($q,$q+$q);$e4=$a4.Replace($q,$q+$q);$stFlag=if($staged){'1'}else{'0'};$del=if($staged){'Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue'}else{''};$run='$p='+$q+$eT+$q+';$env:SELF_PATH='+$q+$eO+$q+';$env:SELF_ARG1='+$q+$e1+$q+';$env:SELF_ARG2='+$q+$e2+$q+';$env:SELF_ARG3='+$q+$e3+$q+';$env:SELF_ARG4='+$q+$e4+$q+';$env:ONECLICK_STAGED='+$q+$stFlag+$q+';$env:ONECLICK_UAC_WINDOW='+$q+'1'+$q+';Set-Location (Join-Path $env:SystemRoot '+$q+'System32'+$q+');try{try{$c=[IO.File]::ReadAllText($p,[Text.Encoding]::ASCII)}finally{'+$del+'};Invoke-Expression $c}catch{Write-Host ('+$q+'[FATAL] '+$q+'+$_.Exception.Message) -ForegroundColor Red;Read-Host '+$q+'Press Enter to exit'+$q+'|Out-Null;exit 1}';$b64=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($run));$psExe=Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe';Start-Process -FilePath $psExe -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand',$b64) -Verb RunAs}catch{if($staged){Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue};$ex=$_.Exception;$w32=if($ex -is [System.ComponentModel.Win32Exception]){$ex}elseif($ex.InnerException -is [System.ComponentModel.Win32Exception]){$ex.InnerException}else{$null};if($w32 -and $w32.NativeErrorCode -eq 1223){exit 0};Write-Host ('[UAC/LAUNCH ERROR] '+$ex.Message) -ForegroundColor Red;if(-not $noP){Read-Host 'Press Enter to exit'|Out-Null};exit 1}"
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -Command "$p=$env:SELF_PATH;$a1=[string]$env:SELF_ARG1;$a2=[string]$env:SELF_ARG2;$a3=[string]$env:SELF_ARG3;$a4=[string]$env:SELF_ARG4;$noP=@($a1,$a2,$a3,$a4)|Where-Object{$_ -match '^(?i)(--no-pause|/no-pause|--nopause|/nopause)$'};$staged=$null;try{$isNet=$p.StartsWith('\\');if(-not $isNet){try{$rt=[IO.Path]::GetPathRoot($p);if($rt -and ([IO.DriveInfo]$rt).DriveType -eq 'Network'){$isNet=$true}}catch{}};$target=$p;if($isNet){$bytes=[IO.File]::ReadAllBytes($p);$dirs=@($env:TEMP,(Join-Path $env:LOCALAPPDATA 'Temp'),(Join-Path $env:PUBLIC 'Documents'))|Where-Object{$_ -and (Test-Path -LiteralPath $_)};foreach($d in $dirs){$owned=$false;try{$rt2=[IO.Path]::GetPathRoot($d);if($rt2 -and ([IO.DriveInfo]$rt2).DriveType -eq 'Network'){continue};$cand=Join-Path $d ('OneClick_USB_Stage_'+[guid]::NewGuid().ToString('N')+'.tmp');$tempFile=[IO.File]::Open($cand,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None);$owned=$true;try{$tempFile.Write($bytes,0,$bytes.Length)}finally{$tempFile.Dispose()};$staged=$cand;break}catch{if($owned){Remove-Item -LiteralPath $cand -Force -ErrorAction SilentlyContinue}}};if(-not $staged){throw 'Cannot stage script from network share to a local temp folder.'};$target=$staged};$q=[string][char]39;$eT=$target.Replace($q,$q+$q);$eO=$p.Replace($q,$q+$q);$e1=$a1.Replace($q,$q+$q);$e2=$a2.Replace($q,$q+$q);$e3=$a3.Replace($q,$q+$q);$e4=$a4.Replace($q,$q+$q);$stFlag=if($staged){'1'}else{'0'};$del=if($staged){'Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue'}else{''};$run='$p='+$q+$eT+$q+';$env:SELF_PATH='+$q+$eO+$q+';$env:SELF_ARG1='+$q+$e1+$q+';$env:SELF_ARG2='+$q+$e2+$q+';$env:SELF_ARG3='+$q+$e3+$q+';$env:SELF_ARG4='+$q+$e4+$q+';$env:ONECLICK_STAGED='+$q+$stFlag+$q+';$env:ONECLICK_UAC_WINDOW='+$q+'1'+$q+';Set-Location (Join-Path $env:SystemRoot '+$q+'System32'+$q+');try{try{$c=[IO.File]::ReadAllText($p,[Text.Encoding]::ASCII)}finally{'+$del+'};Invoke-Expression $c}catch{Write-Host ('+$q+'[FATAL] '+$q+'+$_.Exception.Message) -ForegroundColor Red;Read-Host '+$q+'Press Enter to exit'+$q+'|Out-Null;exit 1}';$b64=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($run));$psExe=Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe';Start-Process -FilePath $psExe -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand',$b64) -Verb RunAs}catch{if($staged){Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue};$ex=$_.Exception;$w32=if($ex -is [System.ComponentModel.Win32Exception]){$ex}elseif($ex.InnerException -is [System.ComponentModel.Win32Exception]){$ex.InnerException}else{$null};if($w32 -and $w32.NativeErrorCode -eq 1223){exit 0};Write-Host ('[UAC/LAUNCH ERROR] '+$ex.Message) -ForegroundColor Red;if(-not $noP){Read-Host 'Press Enter to exit'|Out-Null};exit 1}"
 exit /b %errorlevel%
 
 :RUN_ELEVATED
@@ -193,6 +193,11 @@ function Test-IsStandaloneConsoleWindow {
  return $false
 }
 
+function Get-NativeSystemDirectory {
+ $directory = if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) { "Sysnative" } else { "System32" }
+ return (Join-Path $env:SystemRoot $directory)
+}
+
 # Run native console commands (bcdedit, diskpart, mountvol, shutdown) safely with OEM decoding & timeout
 function Invoke-NativeOem([string]$fileName, [string]$arguments = "", [string]$stdinText = $null, [int]$timeoutMs = 30000) {
  $oemEnc = Get-SystemOemEncoding
@@ -208,7 +213,8 @@ function Invoke-NativeOem([string]$fileName, [string]$arguments = "", [string]$s
 
  $resolvedExe = $fileName
  if ($fileName -and ($fileName -notmatch "[\\/]")) {
-  $sysCand = Join-Path (Join-Path $env:SystemRoot "System32") $fileName
+  # Sysnative exposes native tools such as BCDEdit to a 32-bit PowerShell host.
+  $sysCand = Join-Path (Get-NativeSystemDirectory) $fileName
   if (Test-Path -LiteralPath $sysCand) { $resolvedExe = $sysCand }
  }
 
@@ -227,24 +233,36 @@ function Invoke-NativeOem([string]$fileName, [string]$arguments = "", [string]$s
  $errText = ""
  $exitCode = -1
  $proc = $null
+ $stdoutReader = $null
+ $stderrReader = $null
+ $stdinStream = $null
+ $started = $false
  try {
   $proc = New-Object System.Diagnostics.Process
   $proc.StartInfo = $psi
-  [void]$proc.Start()
+  $started = $proc.Start()
+  if (-not $started) { throw "Process did not start: $fileName" }
+  $timer = [Diagnostics.Stopwatch]::StartNew()
+  $stdoutReader = $proc.StandardOutput
+  $stderrReader = $proc.StandardError
+  $outTask = $stdoutReader.ReadToEndAsync()
+  $errTask = $stderrReader.ReadToEndAsync()
+  $inputReady = $true
   if ($null -ne $stdinText) {
-   $proc.StandardInput.Write($stdinText)
-   $proc.StandardInput.Flush()
-   $proc.StandardInput.Close()
+   $stdinWriter = $proc.StandardInput
+   $stdinStream = $stdinWriter.BaseStream
+   $inputTask = $stdinWriter.WriteAsync($stdinText)
+   $inputReady = $inputTask.Wait($timeoutMs)
+   if ($inputReady) { $stdinWriter.Close() }
   }
-  $outTask = $proc.StandardOutput.ReadToEndAsync()
-  $errTask = $proc.StandardError.ReadToEndAsync()
-  if ($proc.WaitForExit($timeoutMs)) {
-   $proc.WaitForExit()
+  $remaining = [int][Math]::Max(0, $timeoutMs - $timer.ElapsedMilliseconds)
+  $exited = $inputReady -and $proc.WaitForExit($remaining)
+  $remaining = [int][Math]::Max(0, $timeoutMs - $timer.ElapsedMilliseconds)
+  if ($exited -and [Threading.Tasks.Task]::WaitAll(@($outTask, $errTask), $remaining)) {
    $outText = $outTask.Result
    $errText = $errTask.Result
    $exitCode = $proc.ExitCode
   } else {
-   try { $proc.Kill() } catch {}
    $errText = "Command timed out after ${timeoutMs}ms: $fileName $arguments"
    $exitCode = -2
   }
@@ -252,7 +270,13 @@ function Invoke-NativeOem([string]$fileName, [string]$arguments = "", [string]$s
   $errText = $_.Exception.Message
   $exitCode = -1
  } finally {
-  if ($proc) { try { $proc.Dispose() } catch {} }
+  if ($proc) {
+   if ($started -and $exitCode -lt 0) { try { if (-not $proc.HasExited) { $proc.Kill() } } catch {} }
+   foreach ($stream in @($stdinStream, $stdoutReader, $stderrReader)) {
+    if ($stream) { try { $stream.Dispose() } catch {} }
+   }
+   try { $proc.Dispose() } catch {}
+  }
   if ($changedEnc -and $null -ne $prevOutEnc) {
    try { [Console]::OutputEncoding = $prevOutEnc } catch {}
   }

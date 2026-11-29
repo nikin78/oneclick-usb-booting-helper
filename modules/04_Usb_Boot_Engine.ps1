@@ -289,10 +289,10 @@ function Get-PhysicalUsbInfo([array]$usbDisks, [array]$internalDisks = @(), [boo
   $dNum = [int]$disk.Number
   $sizeGB = [math]::Round($disk.Size / 1GB, 1)
   $hasMockParts = ($null -ne $disk.PSObject.Properties["MockPartitions"] -and $null -ne $disk.MockPartitions)
-  $parts = if ($hasMockParts) { @($disk.MockPartitions | Sort-Object PartitionNumber) } else {
+  $parts = @(if ($hasMockParts) { $disk.MockPartitions | Sort-Object PartitionNumber } else {
    if (-not $inventory) { $inventory = Get-DiskInventory }
-   @(Get-DiskPartitionsNormalized $dNum $inventory)
-  }
+   Get-DiskPartitionsNormalized $dNum $inventory
+  })
   $drvLetters = @()
   $mountedLettersOnly = @()
   $diskDevPatterns = @()
@@ -387,8 +387,10 @@ function Get-PhysicalUsbInfo([array]$usbDisks, [array]$internalDisks = @(), [boo
 
    $fs = if ($hasMockParts) { [string]$p.MockFileSystem } else { [string]$p.FileSystem }
    $volLabel = if ($hasMockParts) { ([string]$p.MockLabel).Trim() } else { ([string]$p.FileSystemLabel).Trim() }
-   $volGuidPath = [string]$p.VolumePath
-   $ntVolDev = if ($hasMockParts) { [string]$p.MockNtDevice } elseif ($p.NtDevice) { "partition=" + $p.NtDevice } else { "" }
+  $volGuidPath = if ($p.PSObject.Properties["VolumePath"]) { [string]$p.VolumePath } else { "" }
+  $ntVolDev = if ($hasMockParts) {
+   if ($p.PSObject.Properties["MockNtDevice"]) { [string]$p.MockNtDevice }
+  } elseif ($p.NtDevice) { "partition=" + $p.NtDevice } else { "" }
    if ($ntVolDev) {
     $usbDrivePatterns += $ntVolDev
     $diskDevPatterns += $ntVolDev
@@ -408,7 +410,12 @@ function Get-PhysicalUsbInfo([array]$usbDisks, [array]$internalDisks = @(), [boo
    $isTrueFatFs = ($fs -match "^(?i)(FAT|FAT12|FAT16|FAT32)$")
    $isBootLabel = ($volLabel -match "(?i)^(VTOYEFI|VENTOY|UEFI_NTFS|PHOENIXPE.*|WINPE.*|ESD-USB|ESD-ISO|HBCD_PE|EFI|BOOT)$")
 
-   $probeRoot = if ($p.PSObject.Properties["MockProbeRoot"] -and $p.MockProbeRoot) { [string]$p.MockProbeRoot } elseif ($pLtr -and -not $hasMockParts) { "$($pLtr):\" } elseif ($volGuidPath -and -not $hasMockParts -and (Test-FsEntryExists $volGuidPath)) { $volGuidPath } else { "" }
+   $probeRoot = if ($p.PSObject.Properties["MockProbeRoot"] -and $p.MockProbeRoot) {
+    [string]$p.MockProbeRoot
+   } elseif (-not $hasMockParts) {
+    if ($pLtr -and (Test-FsEntryExists "$($pLtr):\")) { "$($pLtr):\" }
+    elseif ($volGuidPath -and (Test-FsEntryExists $volGuidPath)) { $volGuidPath }
+   }
    $efiRelPath = if ($probeRoot) { Find-BestEfiBinaryOnRoot $probeRoot } else { "" }
    $hasOsPayload = if ($probeRoot) { Test-BootableOsPayloadOnRoot $probeRoot } else { $false }
    $hasLegFiles = if ($probeRoot) { Test-LegacyBootOnRoot $probeRoot } else { $false }
@@ -797,7 +804,7 @@ function Find-MatchedUsbNvramEntries(
 function Test-PreviousDirectBootBounceBack([array]$bcdEntries, $usbItem, [int]$nativeMatchCount) {
  if (-not $usbItem -or (-not [bool]$usbItem.WasPresentAtOsBoot) -or $nativeMatchCount -gt 0) { return $false }
  if (-not $bcdEntries -or $bcdEntries.Count -eq 0) { return $false }
- $devPats = if ($usbItem.PSObject.Properties["DevicePatterns"] -and $usbItem.DevicePatterns) { @($usbItem.DevicePatterns) } else { @() }
+ $devPats = @(if ($usbItem.PSObject.Properties["DevicePatterns"]) { $usbItem.DevicePatterns })
  if ($devPats.Count -eq 0) { return $false }
  $devRe = (@($devPats | ForEach-Object { ConvertTo-SafeDeviceRegex ([string]$_) } | Where-Object { $_ }) | Select-Object -Unique) -join "|"
  if (-not $devRe) { return $false }
@@ -845,31 +852,31 @@ function Get-FirmwareBootManager {
 function Set-VerifiedBootSequence([string]$targetGuid) {
  $parsedGuid = [guid]::Empty
  if (-not [guid]::TryParseExact($targetGuid, "B", [ref]$parsedGuid) -or $parsedGuid -eq [guid]::Empty) {
-  return [PSCustomObject]@{ Success = $false; Error = "INVALID_GUID" }
+  return [PSCustomObject]@{ Success = $false; UnsafeToReboot = $false; Error = "INVALID_GUID" }
  }
  $targetGuid = $parsedGuid.ToString("B")
  $before = Get-FirmwareBootManager
  if (-not $before) {
-  return [PSCustomObject]@{ Success = $false; Error = "Cannot read fwbootmgr bootsequence before scheduling" }
+  return [PSCustomObject]@{ Success = $false; UnsafeToReboot = $false; Error = "Cannot read fwbootmgr bootsequence before scheduling" }
  }
  $priorSequence = $before.BootSequenceIds -join " "
  $setArgs = "/set {fwbootmgr} bootsequence "
  $seqRes = Invoke-NativeOem "bcdedit.exe" ($setArgs + $targetGuid)
  $after = Get-FirmwareBootManager
  if ($seqRes.ExitCode -eq 0 -and $after -and ($after.BootSequenceIds -join " ") -eq $targetGuid) {
-  return [PSCustomObject]@{ Success = $true; Error = "" }
+  return [PSCustomObject]@{ Success = $true; UnsafeToReboot = $false; Error = "" }
  }
  $detail = "fwbootmgr bootsequence read-back verification failed"
  if ($seqRes.ExitCode -ne 0) { $detail = "bcdedit bootsequence write failed: " + (($seqRes.Lines -join " ").Trim()) }
  if ($after -and ($after.BootSequenceIds -join " ") -eq $priorSequence) {
-  return [PSCustomObject]@{ Success = $false; Error = $detail }
+  return [PSCustomObject]@{ Success = $false; UnsafeToReboot = $false; Error = $detail }
  }
  if (-not $after -or $after.BootSequenceIds -contains $targetGuid) {
   $restoreArgs = if ($priorSequence) { $setArgs + $priorSequence } else { "/deletevalue {fwbootmgr} bootsequence" }
   $null = Invoke-NativeOem "bcdedit.exe" $restoreArgs
   $restored = Get-FirmwareBootManager
   if ($restored -and ($restored.BootSequenceIds -join " ") -eq $priorSequence) {
-   return [PSCustomObject]@{ Success = $false; Error = $detail }
+   return [PSCustomObject]@{ Success = $false; UnsafeToReboot = $false; Error = $detail }
   }
  }
  return [PSCustomObject]@{ Success = $false; UnsafeToReboot = $true; Error = ($detail + "; could not verify the previous bootsequence") }
@@ -902,6 +909,7 @@ function New-FirmwareApplicationBcdObject([string]$entryLabel) {
 
  if (-not $created) {
   $wmiError = "OpenStore returned false"
+  $cls = $inOpen = $outOpen = $store = $mo = $inCr = $outCr = $null
   try {
    $co = New-Object System.Management.ConnectionOptions
    $co.EnablePrivileges = $true
@@ -912,8 +920,9 @@ function New-FirmwareApplicationBcdObject([string]$entryLabel) {
    $inOpen = $cls.GetMethodParameters("OpenStore")
    $inOpen["File"] = ""
    $outOpen = $cls.InvokeMethod("OpenStore", $inOpen, $null)
-   if ($outOpen -and [bool]$outOpen["ReturnValue"] -and $outOpen["Store"]) {
-    $fp = [string]$outOpen["Store"]["FilePath"]
+   if ($outOpen -and [bool]$outOpen["ReturnValue"]) { $store = $outOpen["Store"] }
+   if ($store) {
+    $fp = [string]$store["FilePath"]
     $mo = New-Object System.Management.ManagementObject($sc, [System.Management.ManagementPath]('BcdStore.FilePath="' + $fp.Replace('\', '\\') + '"'), $null)
     $inCr = $cls.GetMethodParameters("CreateObject")
     $inCr["Id"] = $newGuid
@@ -927,6 +936,10 @@ function New-FirmwareApplicationBcdObject([string]$entryLabel) {
    }
   } catch {
    $wmiError = $_.Exception.Message
+  } finally {
+   foreach ($wmiObject in @($outCr, $inCr, $mo, $store, $outOpen, $inOpen, $cls)) {
+    if ($wmiObject -is [IDisposable]) { try { $wmiObject.Dispose() } catch {} }
+   }
   }
   if (-not $created) {
    return [PSCustomObject]@{ Success = $false; Guid = ""; Error = ("BcdStore unavailable (CIM: {0}; WMI: {1})" -f $cimError, $wmiError) }
@@ -945,7 +958,7 @@ function New-FirmwareApplicationBcdObject([string]$entryLabel) {
 # Register a verified 1-time UEFI firmware boot entry (with /addlast orphan-GC protection + read-back verification)
 function Invoke-DirectUsbEfiBootSetup($usbDiskItem, [bool]$allowNonFatFallback = $true) {
  if (-not $usbDiskItem) {
-  return [PSCustomObject]@{ Success = $false; Guid = ""; Device = ""; Path = ""; Error = "NO_USB_ITEM" }
+  return [PSCustomObject]@{ Success = $false; Guid = ""; Device = ""; Path = ""; UnsafeToReboot = $false; Error = "NO_USB_ITEM" }
  }
  $diskNum = [int]$usbDiskItem.DiskNumber
  $targetDev = if ($usbDiskItem.PSObject.Properties["BestBootDevice"]) { [string]$usbDiskItem.BestBootDevice } else { "" }
@@ -959,7 +972,7 @@ function Invoke-DirectUsbEfiBootSetup($usbDiskItem, [bool]$allowNonFatFallback =
 
   $crObj = New-FirmwareApplicationBcdObject $entryLabel
   if (-not $crObj.Success -or -not $crObj.Guid) {
-   return [PSCustomObject]@{ Success = $false; Guid = ""; Device = $devTok; Path = $efiPath; StoreUnavailable = $true; Error = ("BcdCreateFirmware: " + $crObj.Error) }
+   return [PSCustomObject]@{ Success = $false; Guid = ""; Device = $devTok; Path = $efiPath; StoreUnavailable = $true; UnsafeToReboot = $false; Error = ("BcdCreateFirmware: " + $crObj.Error) }
   }
   $newGuid = $crObj.Guid
   Remove-StaleToolFirmwareEntries $newGuid
@@ -1001,7 +1014,7 @@ function Invoke-DirectUsbEfiBootSetup($usbDiskItem, [bool]$allowNonFatFallback =
 
   if (-not $devVerified) {
    $null = Invoke-NativeOem "bcdedit.exe" ("/delete " + $newGuid + " /f")
-   return [PSCustomObject]@{ Success = $false; Guid = ""; Device = $usedDev; Path = $efiPath; Error = ("bcdedit device verify: " + $lastDevErr) }
+   return [PSCustomObject]@{ Success = $false; Guid = ""; Device = $usedDev; Path = $efiPath; StoreUnavailable = $false; UnsafeToReboot = $false; Error = ("bcdedit device verify: " + $lastDevErr) }
   }
 
   # Add to bottom of {fwbootmgr} displayorder (/addlast) so AMI/HP/Dell orphan-GC never purges Boot#### before BootNext runs,
@@ -1012,7 +1025,7 @@ function Invoke-DirectUsbEfiBootSetup($usbDiskItem, [bool]$allowNonFatFallback =
   if (-not $seqCheck.Success) {
    $null = Invoke-NativeOem "bcdedit.exe" ("/set {fwbootmgr} displayorder " + $newGuid + " /remove")
    $null = Invoke-NativeOem "bcdedit.exe" ("/delete " + $newGuid + " /f")
-   return [PSCustomObject]@{ Success = $false; Guid = ""; Device = $usedDev; Path = $efiPath; UnsafeToReboot = [bool]$seqCheck.UnsafeToReboot; Error = ("bcdedit bootsequence: " + $seqCheck.Error) }
+   return [PSCustomObject]@{ Success = $false; Guid = ""; Device = $usedDev; Path = $efiPath; StoreUnavailable = $false; UnsafeToReboot = [bool]$seqCheck.UnsafeToReboot; Error = ("bcdedit bootsequence: " + $seqCheck.Error) }
   }
 
   return [PSCustomObject]@{ Success = $true; Guid = $newGuid; Device = $usedDev; Path = $efiPath; Error = "" }
@@ -1064,15 +1077,16 @@ function Invoke-DirectUsbEfiBootSetup($usbDiskItem, [bool]$allowNonFatFallback =
   return (& $registerBcd $fbDev $fbNtDev $fbPath)
  }
 
- return [PSCustomObject]@{ Success = $false; Guid = ""; Device = ""; Path = ""; Error = $lastErr }
+ return [PSCustomObject]@{ Success = $false; Guid = ""; Device = ""; Path = ""; UnsafeToReboot = $false; Error = $lastErr }
 }
 
 # Pure 4-Rule Decision Engine (100% unit-testable without side effects)
 function Resolve-UsbBootDecision($sysInfo, $diag, $usbInfo, [array]$matchedEntries, [int]$rawUsbDiskCount = 0) {
- $allUsbs = if ($usbInfo -and $usbInfo.PhysicalUsbList) { @($usbInfo.PhysicalUsbList) } else { @() }
+ $allUsbs = @(if ($usbInfo -and $usbInfo.PSObject.Properties["PhysicalUsbList"]) { $usbInfo.PhysicalUsbList })
  $bootableUsbs = @($allUsbs | Where-Object { $_.IsBootable })
+ $matchedEntries = @($matchedEntries | Where-Object { $_ })
 
- if ($bootableUsbs.Count -eq 0 -and $allUsbs.Count -eq 1 -and $matchedEntries -and ($matchedEntries | Where-Object { $_.IsExact }).Count -gt 0) {
+ if ($bootableUsbs.Count -eq 0 -and $allUsbs.Count -eq 1 -and @($matchedEntries | Where-Object { $_.IsExact }).Count -gt 0) {
   $allUsbs[0].IsBootable = $true
   $allUsbs[0].IsUefiBootable = $true
   $bootableUsbs = @($allUsbs[0])
@@ -1256,8 +1270,7 @@ function Resolve-UsbBootDecision($sysInfo, $diag, $usbInfo, [array]$matchedEntri
 function Get-UsbBootFullSnapshot([bool]$probeHidden = $true) {
  $sysInfo = Get-SystemInfo
  $bcdRes = Invoke-NativeOem "bcdedit.exe" "/enum firmware"
- $bcdOutput = @($bcdRes.Lines)
- $entries = @(Parse-BcdFirmwareLines $bcdOutput)
+ $entries = @(if ($bcdRes.ExitCode -eq 0) { Parse-BcdFirmwareLines $bcdRes.Lines })
 
  $isWinPE = ([string]$env:SystemDrive -ieq "X:")
  $inventory = Get-DiskInventory
@@ -1334,21 +1347,26 @@ function Parse-CliOptions([array]$rawArgs) {
  $clean = @($rawArgs | Where-Object { $null -ne $_ -and ([string]$_).Trim() -ne "" } | ForEach-Object { ([string]$_).Trim() })
  for ($i = 0; $i -lt $clean.Count; $i++) {
   $a = $clean[$i]
+  $delayText = ""
   if ($a -match "^(?i)(--dry-run|/dry-run|--dryrun|/dryrun|-n)$") { $opts.DryRun = $true }
   elseif ($a -match "^(?i)(--status|/status|-s)$") { $opts.Status = $true }
   elseif ($a -match "^(?i)(--help|/help|-h|/\?)$") { $opts.Help = $true }
   elseif ($a -match "^(?i)(--no-pause|/no-pause|--nopause|/nopause)$") { $opts.NoPause = $true }
   elseif ($a -match "^(?i)(--delay|/delay|-t)$") {
-   if (($i + 1) -lt $clean.Count -and $clean[$i + 1] -match "^\d+$") {
+   if (($i + 1) -lt $clean.Count -and $clean[$i + 1] -match "^[0-9]+$") {
     $i++
-    $opts.DelaySeconds = [Math]::Min(60, [Math]::Max(0, [int]$clean[$i]))
+    $delayText = $clean[$i]
    } else {
     $opts.UnknownArg = $a
    }
-  } elseif ($a -match "^(?i)(?:--delay=|/delay=)(\d+)$") {
-   $opts.DelaySeconds = [Math]::Min(60, [Math]::Max(0, [int]$matches[1]))
+  } elseif ($a -match "^(?i)(?:--delay=|/delay=)([0-9]+)$") {
+   $delayText = $matches[1]
   } elseif (-not $opts.UnknownArg) {
    $opts.UnknownArg = $a
+  }
+  if ($delayText) {
+   $delayValue = 0
+   $opts.DelaySeconds = if ([int]::TryParse($delayText, [ref]$delayValue)) { [Math]::Min(60, $delayValue) } else { 60 }
   }
  }
  return $opts
@@ -1489,7 +1507,7 @@ function Invoke-BootMenuRebootWithNotice($sysInfo, $decision, $opts) {
 # 1) Tier 1 match on BestBootPart -> 2) Exact Tier 2/3 match mentioning BestBootPartNum -> 3) Exact Tier 2/3 match with firmware USB hardware path (Device='') -> 4) Remaining exact match when CanDirectEfiBoot is false (or non-HP/Dell)
 function Select-PreferredNativeNvramEntry($targetUsb, [array]$matchedEntries, $sysInfo = $null) {
  if (-not $matchedEntries -or $matchedEntries.Count -eq 0) { return $null }
- $bestPartPats = if ($targetUsb -and $targetUsb.PSObject.Properties["BestPartPatterns"] -and $targetUsb.BestPartPatterns) { @($targetUsb.BestPartPatterns) } else { @() }
+ $bestPartPats = @(if ($targetUsb -and $targetUsb.PSObject.Properties["BestPartPatterns"]) { $targetUsb.BestPartPatterns })
  $bestPartRe = if ($bestPartPats.Count -gt 0) {
   (@($bestPartPats | ForEach-Object { ConvertTo-SafeDeviceRegex ([string]$_) } | Where-Object { $_ }) | Select-Object -Unique) -join "|"
  } else { "" }
@@ -1528,14 +1546,15 @@ function Invoke-DirectBootSilentOrFallback($sysInfo, $decision, $opts) {
  $targetUsb = $decision.TargetUsb
  $matched = @($decision.MatchedNvram)
  $preferredNative = Select-PreferredNativeNvramEntry $targetUsb $matched $sysInfo
- $otherMatches = @($matched | Where-Object { $_.Identifier -ne $preferredNative.Identifier -and (Test-IsConfirmedUefiNvramEntry $_) })
+ $otherMatches = @($matched | Where-Object { (Test-IsConfirmedUefiNvramEntry $_) -and (-not $preferredNative -or $_.Identifier -ne $preferredNative.Identifier) })
  $allowNonFatFb = (-not ($sysInfo -and $sysInfo.HintVendor -in @("HP", "Dell", "Lenovo", "LG", "Surface")))
 
  if ($opts.DryRun) {
   $method = if ($preferredNative) {
    "NATIVE_NVRAM_BOOTSEQUENCE (" + $preferredNative.Identifier + " : " + $preferredNative.Description + ")"
   } elseif ($targetUsb.CanDirectEfiBoot) {
-   "DIRECT_EFI_REGISTER (" + $targetUsb.BestBootPartDisplay + $targetUsb.BestEfiRelPath + ")"
+   if ($targetUsb.BestEfiRelPath) { "DIRECT_EFI_REGISTER (" + $targetUsb.BestBootPartDisplay + $targetUsb.BestEfiRelPath + ")" }
+   else { "DIRECT_EFI_PROBE (" + $targetUsb.BestBootPartDisplay + ")" }
   } elseif ($otherMatches.Count -gt 0) {
    "FALLBACK_NVRAM_BOOTSEQUENCE (" + $otherMatches[0].Identifier + ")"
   } else { "UNKNOWN" }
@@ -1665,7 +1684,7 @@ function Start-OneClickUsbMain {
    exit 1
   }
 
-  $snap = Get-UsbBootFullSnapshot $true
+  $snap = Get-UsbBootFullSnapshot (-not ($opts.Status -or $opts.DryRun))
   if ($opts.Status) {
    Show-CliStatus $snap
    exit 0

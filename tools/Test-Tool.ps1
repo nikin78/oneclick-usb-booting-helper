@@ -151,7 +151,7 @@ Assert-Eq $mGhost.Count 0 "Disconnected 'unknown' ghost, own firmware entry, and
 # 2. Physical USB Inspection: Single-Boot vs Multi-Partition vs Multi-Boot vs Data-Only
 # ------------------------------------------------------------------------------
 Write-Host "`n=== 2. USB Bootability & Multi-Boot Detection ===" -ForegroundColor Cyan
-$tmpRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("oneclick_usb_test_" + [guid]::NewGuid().ToString("N"))
+$tmpRoot = Join-Path $repoRoot ("oneclick_usb_test_" + [guid]::NewGuid().ToString("N") + ".tmp")
 New-Item -ItemType Directory -Path $tmpRoot -Force | Out-Null
 try {
     # 2A: Plain non-bootable Data USB (2 partitions, zero boot files)
@@ -780,8 +780,237 @@ try {
         Assert-Eq (Invoke-DirectBootSilentOrFallback $mockSysHpFull $directDecision $realOpts) 1 "Unverifiable BootNext rollback fails safely"
         Assert-Eq $bcdScenario.Reboots.Count 0 "Unverifiable BootNext rollback suppresses reboot"
     }
+    Write-Host "=== Hospital PC and failure matrix ===" -ForegroundColor Cyan
+    & {
+        Set-StrictMode -Version Latest
+        $assets = @(
+            @("H8-G2", "C1800000H8", "HP", "HP ProDesk 600 G2 TWR", "i5-6500", "HP", "HP_PRODESK_G1_G5", "G2", "UEFI"),
+            @("H8-G3", "C1900000H8", "HP", "HP ProDesk 600 G3 MT", "i5-7500", "HP", "HP_PRODESK_G1_G5", "G3", "UEFI"),
+            @("H8-uncertain", "C1800000H8", "HP", "", "i5-6500", "HP", "HP_PRODESK_G1_G5", "G2/G3", "UEFI"),
+            @("H2-2023", "C2300000H2", "HP", "", "", "HP", "HP_G8_G9", "Desktop (H2)", "UEFI"),
+            @("H2-2024", "C2400000H2", "HP", "", "i5-13500", "HP", "HP_G8_G9", "Elite Tower 800 G9", "UEFI"),
+            @("H6-CSM", "C1600000H6", "HP", "HP ProDesk 600 G2 TWR", "i5-6500", "HP", "HP_PRODESK_G1_G5", "G2", "Legacy"),
+            @("H1", "C2200000H1", "HP", "", "i5-11500", "HP", "HP_G8_G9", "Desktop (H1)", "UEFI"),
+            @("H4", "C1400000H4", "HP", "HP ProDesk 600 G1 TWR", "i5-4590", "HP", "HP_PRODESK_G1_G5", "G1", "Legacy"),
+            @("HS", "C1500000HS", "HP", "HP ProDesk 600 G1 TWR", "i5-4570", "HP", "HP_PRODESK_G1_G5", "G1", "Legacy"),
+            @("H3-2013", "C1300000H3", "", "", "i5-3470", "HP", "HP_PRODESK_G1_G5", "Compaq Pro 6300", "Legacy"),
+            @("H3-2024", "C2400000H3", "", "", "i5-13500", "HP", "HP_G8_G9", "Elite Tower 800 G9", "UEFI"),
+            @("H3-conflict", "C2400000H3", "", "", "i7-3770", "Standard", "", "Desktop PC", "Legacy"),
+            @("H0-mixed", "C1600000H0", "ASUSTeK", "", "i7-6700K", "ASUS", "", "Desktop PC", "UEFI"),
+            @("H7-mixed", "C1700000H7", "", "", "", "Standard", "", "Desktop PC", "UEFI"),
+            @("HD-G2-DM", "C1600000HD", "HP", "HP ProDesk 600 G2 DM", "i5-6500", "HP", "HP_PRODESK_G1_G5", "G2 DM", "UEFI"),
+            @("HD-reused", "C1600000HD", "ASUSTeK", "", "", "ASUS", "", "Desktop PC", "UEFI"),
+            @("S8", "C1900000S8", "Samsung", "DB400T8A", "i5-8500", "Samsung", "SAMSUNG_DB400T", "DB400T8A", "UEFI"),
+            @("S9", "C2000000S9", "Samsung", "DB400T9A", "i5-9500", "Samsung", "SAMSUNG_DB400T", "DB400T9A", "UEFI"),
+            @("S4-MBR", "C1100000S4", "Samsung", "", "i5-650", "Samsung", "SAMSUNG_LEGACY", "S4", "Legacy"),
+            @("S5-MBR", "C1200000S5", "Samsung", "", "i5-2300", "Samsung", "SAMSUNG_LEGACY", "S5", "Legacy"),
+            @("D1", "C2100000D1", "Dell", "OptiPlex 5070", "i5-9500", "Dell", "DELL_OPTIPLEX_70", "5070", "UEFI"),
+            @("D8-RAID", "C2600000D8", "Dell", "", "", "Dell", "DELL_MODERN", "Desktop (D8)", "UEFI")
+        )
+        $oem949 = [Text.Encoding]::GetEncoding(949)
+        function Get-SystemOemEncoding { return $oem949 }
+        $koUnknown = U "\uC54C \uC218 \uC5C6\uC74C"
+        $koCases = @($koBcd) + @(
+            "---------------------", "$koId {44444444-4444-4444-4444-444444444444}",
+            "$koDev $koUnknown", "$koPath \EFI\BOOT\BOOTX64.EFI", "$koDesc UEFI USB"
+        )
+        $koDiskLine = (U "\uB514\uC2A4\uD06C 10    \uC628\uB77C\uC778     16 GB     0 B       *")
+        $wireData = [Convert]::ToBase64String($oem949.GetBytes(($koCases + $koDiskLine) -join [Environment]::NewLine))
+        $writer = '$b=[Convert]::FromBase64String("' + $wireData + '");[Console]::OpenStandardOutput().Write($b,0,$b.Length)'
+        $encodedWriter = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($writer))
+        $wireResult = Invoke-NativeOem (Join-Path $PSHOME "powershell.exe") ("-NoProfile -EncodedCommand " + $encodedWriter)
+        Assert-Eq $wireResult.ExitCode 0 "CP949 fixture is read through the real native process wrapper"
+        $wireEntries = @(Parse-BcdFirmwareLines $wireResult.Lines)
+        Assert-Eq $wireEntries[0].Description $koWinMgr "CP949 Windows Boot Manager labels decode correctly"
+        Assert-Eq $wireEntries[2].Device $koUnknown "CP949 unknown device decodes correctly"
+        Assert-Eq (@(Parse-DiskpartListDisk $wireResult.Lines)[0].Number) 10 "CP949 DiskPart online row is parsed"
+        $readOnlyBatch = Join-Path $tmpRoot "Read only USB tool.bat"
+        [IO.File]::Copy($batPath, $readOnlyBatch)
+        [IO.File]::SetAttributes($readOnlyBatch, [IO.FileAttributes]::ReadOnly)
+        $readOnlyResult = Invoke-NativeOem "cmd.exe" ('/d /c ""' + $readOnlyBatch + '" --help --no-pause"')
+        Assert-Eq $readOnlyResult.ExitCode 0 "The real batch entry point runs from a read-only file"
+        Assert-True ($readOnlyResult.StdOut -match "OneClick USB Booting Helper" -and
+            ([IO.File]::GetAttributes($readOnlyBatch) -band [IO.FileAttributes]::ReadOnly)) "Read-only execution preserves the source attribute"
+
+        $nativeSystem = Join-Path $tmpRoot "mock-system"
+        $recoveryDir = Join-Path $nativeSystem "Recovery"
+        [void][IO.Directory]::CreateDirectory($recoveryDir)
+        [IO.File]::WriteAllText((Join-Path $recoveryDir "ReAgent.xml"), '<WindowsRE><InstallState state="1"/></WindowsRE>')
+        $oldComputerName = $env:COMPUTERNAME
+        $oldSelfPath = $env:SELF_PATH
+        $oldStage = $env:ONECLICK_STAGED
+        $asset = $null
+        $bootNumbers = @()
+        $diskNumbers = @()
+        $fault = ""
+        $matrixState = @{ Cases = 0; Unexpected = @(); CreateCount = 0; Reboots = @() }
+        $basicType = "{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}"
+        $espRoot = $dPeEsp
+        $payloadRoot = $dPeWim
+        $generalRoot = $dPeData
+        $dataRoot = $dData1
+
+        foreach ($commandName in @("Get-CimInstance", "Get-Disk", "Get-Partition", "Get-Volume", "Get-PnpDeviceProperty")) {
+            Set-Item -LiteralPath ("Function:local:" + $commandName) -Value {
+                $commandUsed = $MyInvocation.MyCommand.Name
+                if ($commandUsed -ne "Get-CimInstance") { $matrixState.Unexpected += $commandUsed }
+                if ($fault -eq "ServiceDown") { throw "RPC server unavailable" }
+                throw "Invalid CIM class"
+            }
+        }
+        Set-Item -LiteralPath Function:local:Get-ItemProperty -Value {
+            param($Path, $LiteralPath, $Name)
+            if ($Path -like "*\System\BIOS") {
+                return [PSCustomObject]@{ SystemManufacturer = $asset[2]; SystemProductName = $asset[3] }
+            }
+            if ($LiteralPath -like "*\CentralProcessor\0") { return @{ ProcessorNameString = $asset[4] } }
+            if ($Name -eq "PEFirmwareType") { return @{ PEFirmwareType = if ($asset[8] -eq "UEFI") { 2 } else { 1 } } }
+            if ($Name -eq "UEFISecureBootEnabled") { return @{ UEFISecureBootEnabled = [int]($asset[8] -eq "Legacy") } }
+            throw "Mock registry key missing: $Path $LiteralPath"
+        }
+        Set-Item -LiteralPath Function:local:Confirm-SecureBootUEFI -Value {
+            if ($asset[8] -eq "Legacy") { throw "Secure Boot unsupported in CSM" }
+            return $false
+        }
+        function Get-SmbiosSystemInfo { return @{} }
+        function Get-NativeFirmwareMode { return $asset[8] }
+        function Get-NativeSystemDirectory { return $nativeSystem }
+        function Get-NativeDiskList {
+            foreach ($diskNumber in $diskNumbers) {
+                $bus = switch ($diskNumber) { 10 { "RAID" } 14 { "File Backed Virtual" } default { "USB" } }
+                $diskName = switch ($diskNumber) { 10 { "Intel VMD RTL9210" } 14 { "Microsoft Virtual Disk" } default { "Synthetic USB $diskNumber" } }
+                [PSCustomObject]@{
+                    Number = $diskNumber; BusType = $bus; FriendlyName = $diskName; Size = 16GB
+                    IsOnline = $true; IsReadOnly = ($diskNumber -eq 15); IsRemovable = $true
+                    UsbAncestor = ($diskNumber -ne 10); NeedsFallback = $false; Path = ""; ContainerId = ""
+                    PnpDeviceId = ""; ArrivalState = "AfterBoot"
+                }
+            }
+        }
+        function Get-NativeDiskLayout($diskNumber) {
+            $style = if ($diskNumber -eq 10 -and $asset[8] -eq "Legacy") { "MBR" } else { "GPT" }
+            $parts = @(if ($diskNumber -ge 15) {
+                $isBoot = $diskNumber -in $bootNumbers
+                $partCount = if ($isBoot) { 3 } else { 1 }
+                for ($n = 1; $n -le $partCount; $n++) {
+                    [PSCustomObject]@{
+                        PartitionNumber = $n; Offset = $n * 1GB; Size = 1GB; Guid = ""
+                        GptType = if ($isBoot -and $n -eq 1) { $script:GptEfiGuid } else { $basicType }
+                        IsActive = $false; MbrType = $null
+                    }
+                }
+            })
+            return @{ PartitionStyle = $style; Partitions = $parts }
+        }
+        function Get-NativeVolumeList {
+            foreach ($diskNumber in $diskNumbers) {
+                if ($diskNumber -lt 15) { continue }
+                $roots = @(if ($diskNumber -in $bootNumbers) { $espRoot; $payloadRoot; $generalRoot } else { $dataRoot })
+                for ($n = 1; $n -le $roots.Count; $n++) {
+                    [PSCustomObject]@{
+                        VolumePath = $roots[$n - 1]; PartitionNumber = $n
+                        AccessPaths = @(if ($n -eq 2) { "Z:\" } elseif ($n -eq 3) { "Y:\" })
+                        FileSystem = if ($diskNumber -notin $bootNumbers) { "NTFS" } else { @("FAT32", "NTFS", "exFAT")[$n - 1] }
+                        FileSystemLabel = ""
+                        Extents = @([PSCustomObject]@{ DiskNumber = $diskNumber; Offset = $n * 1GB })
+                    }
+                }
+            }
+        }
+        function Get-NativeVolumeForPath($path) {
+            if ($path -eq ($env:SystemDrive + "\")) { return @{ Extents = @([PSCustomObject]@{ DiskNumber = 10 }) } }
+            if ($path -eq $env:SELF_PATH -and 15 -in $diskNumbers) { return @{ Extents = @([PSCustomObject]@{ DiskNumber = 15 }) } }
+        }
+        function Test-FsEntryExists($fullPath) {
+            return ($fullPath -and $fullPath.StartsWith($tmpRoot + "\") -and
+                ([IO.File]::Exists($fullPath) -or [IO.Directory]::Exists($fullPath)))
+        }
+        function Resolve-DosDeviceTarget($dosDeviceName) {
+            if ($dosDeviceName -eq $espRoot) { return "\Device\HarddiskVolume151" }
+        }
+        function Invoke-WithEspMount {
+            $matrixState.Unexpected += "ESP mount"
+            throw "Tests only permit read-only inspection"
+        }
+        function Invoke-NativeOem($fileName, $arguments) {
+            if ($fileName -eq "bcdedit.exe" -and $arguments -eq "/enum firmware") {
+                if ($fault -eq "ServiceDown") { return @{ ExitCode = 0; Lines = $wireResult.Lines[0..4] } }
+                return @{ ExitCode = 1; Lines = ($wireResult.Lines -replace 'partition=F:', 'partition=\Device\HarddiskVolume151') }
+            }
+            if ($fileName -eq "bcdedit.exe" -and $arguments -eq "/enum {current}") {
+                $loader = if ($asset[8] -eq "Legacy") { "winload.exe" } else { "winload.efi" }
+                return @{ ExitCode = [int]($fault -eq "ClassDamage"); Lines = @($loader, "recoverysequence {55555555-5555-5555-5555-555555555555}") }
+            }
+            $matrixState.Unexpected += "$fileName $arguments"
+            throw "Unexpected native command: $fileName $arguments"
+        }
+        function New-FirmwareApplicationBcdObject($entryLabel) {
+            if ($entryLabel -ne $script:FirmwareEntryLabel) { throw "Wrong BCD entry label" }
+            $matrixState.CreateCount++
+            return @{ Success = $false; Guid = ""; Error = $fault }
+        }
+        function Invoke-SafeRebootCore($arguments) {
+            $matrixState.Reboots += $arguments
+            return @{ Success = $true }
+        }
+
+        try {
+            $env:SELF_PATH = "Y:\Tools\OneClick_USB_Boot.bat"
+            $env:ONECLICK_STAGED = "0"
+            foreach ($asset in $assets) {
+                $env:COMPUTERNAME = $asset[1]
+                foreach ($fault in @("ServiceDown", "ClassDamage")) {
+                    foreach ($topology in @("None", "DataOnly", "OneBoot", "TwoBoot")) {
+                        $label = "$($asset[0])/$fault/$topology"
+                        $matrixState.Cases++
+                        $bootNumbers = @(switch ($topology) { "OneBoot" { 15 } "TwoBoot" { 15; 16 } })
+                        $diskNumbers = @(10; 14; $bootNumbers; if ($topology -eq "DataOnly") { 17 })
+                        $snapshot = Get-UsbBootFullSnapshot $false
+                        Assert-Eq $snapshot.SysInfo.HintVendor $asset[5] "$label vendor"
+                        Assert-Eq $snapshot.SysInfo.GenFamily $asset[6] "$label BIOS family"
+                        Assert-True ($snapshot.SysInfo.ModelName.Contains($asset[7])) "$label model"
+                        Assert-Eq $snapshot.BiosDiag.BootMode.Mode $asset[8] "$label actual boot mode"
+                        Assert-Eq $snapshot.BiosDiag.SecureBootState "Off" "$label stale CSM Secure Boot is ignored"
+                        Assert-Eq $snapshot.Decision.MatchedNvram.Count 0 "$label failed or unrelated BCD entries are ignored"
+                        $expectedDevices = @(if ($topology -eq "DataOnly") { 17 } else { $bootNumbers })
+                        Assert-Eq (($snapshot.UsbInfo.PhysicalUsbList | ForEach-Object { $_.DiskNumber }) -join ",") ($expectedDevices -join ",") "$label excludes VMD and mounted VHDX"
+                        $expectedRule = switch ($topology) { "OneBoot" { if ($asset[8] -eq "UEFI") { 2 } else { 4 } } "TwoBoot" { 3 } default { 1 } }
+                        Assert-Eq $snapshot.Decision.Rule $expectedRule "$label USB decision"
+                        if ($topology -eq "DataOnly") {
+                            Assert-Eq $snapshot.Decision.ReasonCode "DATA_USB_ONLY" "$label never promotes a data-only disk"
+                        } elseif ($bootNumbers.Count) {
+                            $usb = $snapshot.UsbInfo.PhysicalUsbList[0]
+                            Assert-Eq $usb.BestBootPartNum 1 "$label hidden FAT32 takes priority over NTFS"
+                            Assert-Eq $usb.BestBootDevice 'partition=\Device\HarddiskVolume151' "$label uses hidden ESP device"
+                            Assert-True ($usb.IsSelfHostUsb -and $usb.IsReadOnly -and -not $usb.IsMultiBoot) "$label identifies the offline read-only self-host USB"
+                            if ($expectedRule -eq 2) {
+                                $matrixState.Reboots = @()
+                                $opts = Parse-CliOptions @("--delay", "0", "--no-pause")
+                                $null = Invoke-DirectBootSilentOrFallback $snapshot.SysInfo $snapshot.Decision $opts
+                                Assert-Eq ($matrixState.Reboots -join ",") "/r /o /f /t 0" "$label BcdStore failure falls back to WinRE"
+                            } elseif ($expectedRule -eq 3) {
+                                $expectedAction = if ($asset[8] -eq "UEFI") { "BOOT_MENU" } else { "BIOS_SETUP" }
+                                Assert-Eq $snapshot.Decision.Action $expectedAction "$label two-disk fallback"
+                            }
+                        }
+                    }
+                }
+            }
+        } finally {
+            $env:COMPUTERNAME = $oldComputerName
+            $env:SELF_PATH = $oldSelfPath
+            $env:ONECLICK_STAGED = $oldStage
+        }
+        Assert-Eq $matrixState.Cases 176 "Hospital matrix covers 22 profiles, two fault types and four USB topologies"
+        Assert-True ($matrixState.CreateCount -gt 0) "Custom UEFI creation failure is exercised"
+        Assert-Eq $matrixState.Unexpected.Count 0 "No matrix case runs a WMI-backed storage query, mount or native write"
+    }
 } finally {
-    Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
+    $testDirectory = Get-Item -LiteralPath $tmpRoot -ErrorAction SilentlyContinue
+    if ($testDirectory -and $testDirectory.Parent.FullName -eq $repoRoot -and
+        -not ($testDirectory.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        Remove-Item -LiteralPath $testDirectory.FullName -Recurse -Force
+    }
 }
 
 # ------------------------------------------------------------------------------
@@ -801,7 +1030,7 @@ Write-Host "`n=== 4. Vendor BIOS Parsers & CLI Options ===" -ForegroundColor Cya
     function Get-SmbiosSystemInfo { return $identity }
     Set-Item -LiteralPath Function:local:Get-ItemProperty -Value {
         param($Path, $LiteralPath, $Name)
-        if ($Path -like "*\System\BIOS") { return $fixture.Bios }
+        if ($Path -like "*\System\BIOS") { return [PSCustomObject]$fixture.Bios }
         if ($LiteralPath -like "*\CentralProcessor\0" -and $Name -eq "ProcessorNameString") {
             return @{ ProcessorNameString = " Intel(R) Core(TM) i5-12500 " }
         }
@@ -870,6 +1099,8 @@ Assert-Eq $opts3.UnknownArg "--statu" "Typo CLI flag (--statu) captured in Unkno
 
 $opts4 = Parse-CliOptions @("--delay", "abc")
 Assert-Eq $opts4.UnknownArg "--delay" "Invalid --delay value captured in UnknownArg"
+Assert-Eq (Parse-CliOptions @("--delay", "99999999999999999999999999")).DelaySeconds 60 "CLI space-separated large delay is bounded without overflow"
+Assert-Eq (Parse-CliOptions @("--delay=99999999999999999999999999")).DelaySeconds 60 "CLI equals-form large delay is bounded without overflow"
 
 # ------------------------------------------------------------------------------
 # 5. Live System Authenticode Check & End-to-End Subprocess Smoke Test
@@ -883,6 +1114,18 @@ if (Test-Path -LiteralPath $winBootMgfw) {
 $helpRun = Invoke-NativeOem "cmd.exe" ('/c ""' + $batPath + '" --help"')
 Assert-Eq $helpRun.ExitCode 0 "OneClick_USB_Boot.bat --help exits 0"
 Assert-True (($helpRun.StdOut + $helpRun.StdErr) -match "OneClick USB Booting Helper") "OneClick_USB_Boot.bat --help prints header"
+
+$testPowerShell = Join-Path $PSHOME "powershell.exe"
+$pipeScript = '[Console]::Out.Write(("a" * 131072)); [Console]::Error.Write(("b" * 131072)); [Console]::Out.Write([Console]::In.ReadToEnd().Length)'
+$pipeArgs = "-NoProfile -EncodedCommand " + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($pipeScript))
+$pipeRun = Invoke-NativeOem $testPowerShell $pipeArgs ("c" * 131072) 10000
+Assert-Eq $pipeRun.ExitCode 0 "Native wrapper drains stdout and stderr while supplying stdin"
+Assert-True ($pipeRun.StdOut.EndsWith("131072") -and $pipeRun.StdErr.Length -eq 131072) "Native wrapper preserves all bytes in both pipes"
+
+$blockedInputScript = '[Threading.Thread]::Sleep(15000)'
+$blockedInputArgs = "-NoProfile -EncodedCommand " + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($blockedInputScript))
+$blockedInput = Invoke-NativeOem $testPowerShell $blockedInputArgs ("c" * 131072) 500
+Assert-Eq $blockedInput.ExitCode -2 "Native wrapper timeout includes a blocked stdin pipe"
 
 # ------------------------------------------------------------------------------
 # 6. PowerShell AST Static Quality Audit (Unused parameters, automatic vars)
