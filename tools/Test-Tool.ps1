@@ -757,14 +757,24 @@ try {
         $realOpts = Parse-CliOptions @("--delay", "0", "--no-pause")
         $directDecision = @{
             TargetUsb = $infoSingleFat.PhysicalUsbList[0]
-            MatchedNvram = @([PSCustomObject]@{ Identifier = $targetId; Description = "UEFI USB"; MatchTier = 4; IsExact = $false })
+            MatchedNvram = @($staleNtfsNvram[0])
             CanBootMenu = $true
         }
         $bcdScenario.Mode = "FirmwareEnum"; $bcdScenario.Reads = 0; $bcdScenario.Calls = @()
-        Assert-Eq (Invoke-DirectBootSilentOrFallback $mockSysHpFull $directDecision $realOpts) 0 "BcdStore failure permits an existing UEFI entry verified through firmware enumeration"
-        Assert-Eq $bcdScenario.CreateCount 1 "BcdStore failure is attempted once"
+        Assert-Eq (Invoke-DirectBootSilentOrFallback $mockSysHpFull $directDecision $realOpts) 0 "An exact UEFI entry can be verified through firmware enumeration"
+        Assert-Eq $bcdScenario.CreateCount 0 "Verified existing entry does not need BcdStore"
         Assert-Eq ($bcdScenario.Reboots -join "|") "/r /f /t 0" "Verified existing entry uses direct reboot"
         Assert-True ($bcdScenario.Calls -contains "/enum firmware") "Direct fwbootmgr query failure uses firmware enumeration"
+
+        $directDecision.MatchedNvram = @(
+            [PSCustomObject]@{ Identifier = $targetId; Description = "UEFI USB"; Device = ""; Path = ""; MatchTier = 4; IsExact = $false },
+            [PSCustomObject]@{ Identifier = $secondId; Description = "UEFI USB Partition 2"; Device = "partition=F:"; Path = "\EFI\BOOT\BOOTX64.EFI"; MatchTier = 2; IsExact = $true }
+        )
+        $bcdScenario.Reboots = @(); $bcdScenario.Calls = @()
+        Assert-Eq (Invoke-DirectBootSilentOrFallback @{ HintVendor = "Dell" } $directDecision $realOpts) 0 "Dell proceeds to Advanced Boot when BcdStore cannot create the preferred entry"
+        Assert-Eq $bcdScenario.CreateCount 1 "Dell attempts the preferred FAT registration exactly once"
+        Assert-Eq ($bcdScenario.Reboots -join "|") "/r /o /f /t 0" "Dell never direct boots a generic or a different-partition entry"
+        Assert-Eq $bcdScenario.Calls.Count 0 "Generic and sibling entries never reach BootNext scheduling"
 
         $directDecision.MatchedNvram = @()
         $bcdScenario.Reboots = @(); $bcdScenario.WinreFails = $true

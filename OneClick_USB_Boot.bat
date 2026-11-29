@@ -44,8 +44,8 @@ function U([string]$str) {
 
 $ErrorActionPreference = "Continue"
 $script:ToolVersion = "1.0.1"
-$script:BuildDate = "2026-11-29"
-$script:BuildCommit = "3afeaf4"
+$script:BuildDate = "2026-11-30"
+$script:BuildCommit = "764d7da"
 $script:FirmwareEntryLabel = "OneClick USB Boot"
 $script:GptEfiGuid = "{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}"
 $script:GptRecoveryGuid = "{de94bba4-06d1-4d40-a16a-bfd50179d6ac}"
@@ -4211,6 +4211,8 @@ function Select-PreferredNativeNvramEntry($targetUsb, [array]$matchedEntries, $s
   (@($bestPartPats | ForEach-Object { ConvertTo-SafeDeviceRegex ([string]$_) } | Where-Object { $_ }) | Select-Object -Unique) -join "|"
  } else { "" }
  $bestPNum = if ($targetUsb -and $targetUsb.PSObject.Properties["BestBootPartNum"]) { [int]$targetUsb.BestBootPartNum } else { 0 }
+ $strictFatOem = ($sysInfo -and $sysInfo.HintVendor -in @("HP", "Dell", "Lenovo", "LG", "Surface"))
+ $requirePreferredPart = ($strictFatOem -and $targetUsb.CanDirectEfiBoot)
 
  # 1) Tier 1 match pointing explicitly to the highest-scored boot partition
  if ($bestPartRe) {
@@ -4219,7 +4221,16 @@ function Select-PreferredNativeNvramEntry($targetUsb, [array]$matchedEntries, $s
  }
 
  # 2) Exact Tier 2/3 UEFI match (native motherboard PciRoot/USB entry; excludes Legacy CSM BBS placeholders)
- $exactTier23 = @($matchedEntries | Where-Object { $_.IsExact -and $_.MatchTier -in @(2, 3) -and (Test-IsConfirmedUefiNvramEntry $_) })
+ $exactTier23 = @($matchedEntries | Where-Object {
+  if (-not $_.IsExact -or $_.MatchTier -notin @(2, 3) -or -not (Test-IsConfirmedUefiNvramEntry $_)) { return $false }
+  if (-not $requirePreferredPart) { return $true }
+  $device = ([string]$_.Device).Trim()
+  if ($device) { return ($bestPartRe -and $device -match $bestPartRe) }
+  if ($bestPNum -gt 0 -and [string]$_.Description -match "(?i)(?:Partition|Part)\s*(\d+)\b") {
+   return ($matches[1] -eq [string]$bestPNum)
+  }
+  return $true
+ })
  if ($exactTier23.Count -gt 0) {
   if ($bestPNum -gt 0) {
    $partSpecific = $exactTier23 | Where-Object { [string]$_.Description -match ("(?i)(?:Partition|Part)\s*" + $bestPNum + "\b") } | Select-Object -First 1
@@ -4231,8 +4242,7 @@ function Select-PreferredNativeNvramEntry($targetUsb, [array]$matchedEntries, $s
  }
 
  # 3) Remaining confirmed UEFI exact match on a sibling partition (safe on AMI boards that enumerated that partition themselves; skipped on strict FAT-only OEMs when a separate FAT ESP exists)
- $strictFatOem = ($sysInfo -and $sysInfo.HintVendor -in @("HP", "Dell", "Lenovo", "LG", "Surface"))
- if (-not $strictFatOem -or (-not $targetUsb.CanDirectEfiBoot)) {
+ if (-not $requirePreferredPart) {
   $anyExact = $matchedEntries | Where-Object { $_.IsExact -and (Test-IsConfirmedUefiNvramEntry $_) } | Select-Object -First 1
   if ($anyExact) { return $anyExact }
  }
@@ -4245,7 +4255,10 @@ function Invoke-DirectBootSilentOrFallback($sysInfo, $decision, $opts) {
  $targetUsb = $decision.TargetUsb
  $matched = @($decision.MatchedNvram)
  $preferredNative = Select-PreferredNativeNvramEntry $targetUsb $matched $sysInfo
- $otherMatches = @($matched | Where-Object { (Test-IsConfirmedUefiNvramEntry $_) -and (-not $preferredNative -or $_.Identifier -ne $preferredNative.Identifier) })
+ $otherMatches = @($matched | Where-Object {
+  $_.IsExact -and (-not $preferredNative -or $_.Identifier -ne $preferredNative.Identifier) -and
+  (Select-PreferredNativeNvramEntry $targetUsb @($_) $sysInfo)
+ })
  $allowNonFatFb = (-not ($sysInfo -and $sysInfo.HintVendor -in @("HP", "Dell", "Lenovo", "LG", "Surface")))
 
  if ($opts.DryRun) {
