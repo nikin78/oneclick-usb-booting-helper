@@ -210,6 +210,12 @@ function Get-UsbPnpDiskLookup {
   } catch {} finally { if ($usbRoot) { $usbRoot.Dispose() } }
  }
 
+ $osBootTime = $null
+ try {
+  $osCim = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
+  if ($osCim -and $osCim.LastBootUpTime) { $osBootTime = [datetime]$osCim.LastBootUpTime }
+ } catch {}
+
  $bridgeRegex = "(?i)(RTL9210|RTL9220|JMS583|JMS580|JMS578|JMS576|JMS567|JMS586|JMicron\s+Generic|ASM236|ASM2464|ASM1153|ASM235|ASMedia|HSEN\s*10G|10G-NVME|VL711|VL715|VL716|GL322\d|Norelsys|NS106[68]|SM2320)"
  try {
   foreach ($dd in @(Get-CimInstance -ClassName Win32_DiskDrive -ErrorAction SilentlyContinue)) {
@@ -237,6 +243,7 @@ function Get-UsbPnpDiskLookup {
    }
 
    $isInternalContainer = $false
+   $wasPresentAtBoot = $false
    if ($pnpId) {
     $devKey = $null
     try {
@@ -252,12 +259,22 @@ function Get-UsbPnpDiskLookup {
       }
      }
     } catch {} finally { if ($devKey) { $devKey.Dispose() } }
+
+    if ($isUsb -and $null -ne $osBootTime -and (Get-Command Get-PnpDeviceProperty -ErrorAction SilentlyContinue)) {
+     try {
+      $arrProp = Get-PnpDeviceProperty -InstanceId $pnpId -KeyName "DEVPKEY_Device_LastArrivalDate" -ErrorAction Stop
+      if ($arrProp -and $arrProp.Data -is [datetime]) {
+       $wasPresentAtBoot = (([datetime]$arrProp.Data) -le $osBootTime.AddSeconds(45))
+      }
+     } catch {}
+    }
    }
 
    $map[$idx] = [PSCustomObject]@{
     IsExternalUsb       = [bool]$isUsb
     IsInternalContainer = [bool]$isInternalContainer
     MatchedUsbContainer = [bool]$matchedUsbContainer
+    WasPresentAtOsBoot  = [bool]$wasPresentAtBoot
     IsBridgeModel       = [bool](($model -match $bridgeRegex) -or ($pnpId -match $bridgeRegex))
     PnpDeviceId         = $pnpId
     Model               = $model
@@ -286,7 +303,7 @@ function Get-DiskPartitionsNormalized([int]$diskNum, [bool]$useDiskpartFallback)
     DriveLetter = $dlStr
     VolumePath = $volPath
     GptType = [string]$p.GptType
-    IsEsp = ($p.GptType -eq $gptEfiGuid)
+    IsEsp = ($p.GptType -eq $script:GptEfiGuid)
     IsActive = [bool]$p.IsActive
     IsPrimary = ($null -ne $p.MbrType -and [int]$p.MbrType -gt 0 -and [int]$p.MbrType -ne 5 -and [int]$p.MbrType -ne 15)
     Size = [int64]$p.Size
@@ -304,7 +321,7 @@ function Get-DiskPartitionsNormalized([int]$diskNum, [bool]$useDiskpartFallback)
    PartitionNumber = $pp.PartitionNumber
    DriveLetter = $det.DriveLetter
    VolumePath = ""
-   GptType = if ($det.IsEspGuid) { $gptEfiGuid } else { "" }
+   GptType = if ($det.IsEspGuid) { $script:GptEfiGuid } else { "" }
    IsEsp = ($pp.IsEsp -or $det.IsEspGuid)
    IsActive = $det.IsActive
    IsPrimary = $pp.IsPrimary
@@ -379,6 +396,7 @@ function Get-ClassifiedDisks([bool]$isWinPE = $false) {
    if ($pnpInfo) {
     try { Add-Member -InputObject $d -NotePropertyName "PnpTokens" -NotePropertyValue $pnpInfo.PnpTokens -Force } catch {}
     try { Add-Member -InputObject $d -NotePropertyName "PnpDeviceId" -NotePropertyValue $pnpInfo.PnpDeviceId -Force } catch {}
+    try { Add-Member -InputObject $d -NotePropertyName "WasPresentAtOsBoot" -NotePropertyValue ([bool]$pnpInfo.WasPresentAtOsBoot) -Force } catch {}
    }
    try { Add-Member -InputObject $d -NotePropertyName "IsVirtualDisk" -NotePropertyValue $isVirtualFileDisk -Force } catch {}
    try { Add-Member -InputObject $d -NotePropertyName "IsSelfHostUsb" -NotePropertyValue $isSelfDisk -Force } catch {}
@@ -426,7 +444,7 @@ function Get-ClassifiedDisks([bool]$isWinPE = $false) {
 
  # Fallback when Storage cmdlets are unavailable
  $ldRes = Invoke-NativeOem "diskpart.exe" "" "list disk`r`nexit`r`n"
- $parsedDisks = @(Parse-DiskpartListDisk $ldRes.Lines | Where-Object { $_.IsOnline })
+ $parsedDisks = @(Parse-DiskpartListDisk $ldRes.Lines | Where-Object { $_.IsOnline -and $_.Size -gt 0 })
  foreach ($pd in $parsedDisks) {
   $ddRes = Invoke-NativeOem "diskpart.exe" "" ("select disk " + $pd.Number + "`r`ndetail disk`r`nexit`r`n")
   $det = Parse-DiskpartDetailDisk $ddRes.Lines
@@ -447,6 +465,7 @@ function Get-ClassifiedDisks([bool]$isWinPE = $false) {
    Path = ""
    PnpTokens = if ($pnpInfo) { $pnpInfo.PnpTokens } else { @() }
    PnpDeviceId = if ($pnpInfo) { $pnpInfo.PnpDeviceId } else { "" }
+   WasPresentAtOsBoot = if ($pnpInfo) { [bool]$pnpInfo.WasPresentAtOsBoot } else { $false }
   }
   if ($isUsbFallback) { $usbDisks += $obj } else { $internalDisks += $obj }
  }

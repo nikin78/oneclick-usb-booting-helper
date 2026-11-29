@@ -195,6 +195,48 @@ function Get-SystemInfo {
   default    { U "BIOS F2 \uB610\uB294 Del \u00B7 \uBD80\uD305 \uBA54\uB274 \uB2E8\uCD95\uD0A4" }
  }
 
+ $bootMenuKey = switch ($hintVendor) {
+  "HP"       { "F9" }
+  "Dell"     { "F12" }
+  "Samsung"  { "F10/F12" }
+  "Lenovo"   { "F12" }
+  "LG"       { "F10" }
+  "ASUS"     { "F8" }
+  "ASRock"   { "F11" }
+  "Gigabyte" { "F12" }
+  "MSI"      { "F11" }
+  "Surface"  { U "\uBCFC\uB968 \uC5C5+\uC804\uC6D0" }
+  default    { "F12/F11/F9" }
+ }
+
+ $biosSetupKey = switch ($hintVendor) {
+  "HP"       { if ($hospProf.GenFamily -eq "HP_PRODESK_G1_G5") { "Esc/F10" } else { "F10" } }
+  "Dell"     { "F2" }
+  "Samsung"  { "F2" }
+  "Lenovo"   { "F1" }
+  "LG"       { "F2" }
+  "ASUS"     { "F2/Del" }
+  "ASRock"   { "F2/Del" }
+  "Gigabyte" { "Del" }
+  "MSI"      { "Del" }
+  "Surface"  { U "\uBCFC\uB968 \uC5C5+\uC804\uC6D0" }
+  default    { "F2/Del" }
+ }
+
+ $biosSaveKey = switch ($hintVendor) {
+  "Dell"    { "Apply/Exit" }
+  "Surface" { "Exit" }
+  default   { "F10" }
+ }
+
+ $biosShortAction = switch ($hintVendor) {
+  "HP"      { U "Advanced > Boot Options\uC5D0\uC11C USB Storage Boot \uCF1C\uAE30, Fast Boot \uB044\uAE30" }
+  "Dell"    { U "Boot Configuration\uC5D0\uC11C USB Boot \uCF1C\uAE30, Fastboot\uC740 Thorough \uC124\uC815" }
+  "Samsung" { U "Boot\uC5D0\uC11C Fast BIOS Mode \uB044\uAE30, \uD544\uC694 \uC2DC Secure Boot Control \uB044\uAE30" }
+  "Lenovo"  { U "Startup\uC5D0\uC11C USB Boot \uCF1C\uAE30, Fast Boot\u00B7Secure Boot \uB044\uAE30" }
+  default   { U "USB Boot \uCF1C\uAE30, Fast Boot \uBC0F \uD544\uC694 \uC2DC Secure Boot \uB044\uAE30" }
+ }
+
  return [PSCustomObject]@{
   Vendor = $vendor
   HintVendor = $hintVendor
@@ -206,6 +248,10 @@ function Get-SystemInfo {
   BiosVersion = [string]$bios.SMBIOSBIOSVersion
   BiosHint = $vendorBiosHint
   BiosGuideShort = $biosGuideShort
+  BootMenuKey = $bootMenuKey
+  BiosSetupKey = $biosSetupKey
+  BiosSaveKey = $biosSaveKey
+  BiosShortAction = $biosShortAction
  }
 }
 
@@ -746,7 +792,7 @@ function Resolve-BiosCrossCheckVerdict(
  }
 }
 
-function Get-BiosDiagnostics($sysInfo, [array]$usbDisks, [array]$bcdEntries, [int]$matchedNvramCount = -1) {
+function Get-BiosDiagnostics($sysInfo, [array]$usbDisks, [array]$bcdEntries, [int]$matchedNvramCount = -1, [bool]$firmwareEnumOk = $true) {
  $vendor = $sysInfo.Vendor
  $koBootMgr = U "Windows \uBD80\uD305 \uAD00\uB9AC\uC790"
  $unknownDevRe = "^(?i)(unknown|" + (U "\uC54C\s*\uC218\s*\uC5C6\uC74C") + ")(\s|$)"
@@ -835,6 +881,10 @@ function Get-BiosDiagnostics($sysInfo, [array]$usbDisks, [array]$bcdEntries, [in
    $wmiDetail = $dellRes.UsbDetail
    $fastBootWarn = $dellRes.FastBootWarn
    $fastBootDetail = $dellRes.FastBootDetail
+   if (-not $fastBootWarn -and $dellRes.FastBootMode -match "(?i)^Auto$" -and $usbDisks.Count -gt 0 -and $effectiveMatchCount -eq 0) {
+    $fastBootWarn = $true
+    $fastBootDetail = "Dell WMI: Fastboot = Auto"
+   }
    $secWmiSignal = $dellRes.SecureBootWmi
    $thirdPartyCaDisabled = [bool]$dellRes.ThirdPartyCaDisabled
    $portWarn = $dellRes.PortWarn
@@ -887,9 +937,14 @@ function Get-BiosDiagnostics($sysInfo, [array]$usbDisks, [array]$bcdEntries, [in
  $verdict = Resolve-BiosCrossCheckVerdict `
   $vendor $wmiState $wmiDetail $portWarn $portDetail `
   $nvramHasStrictUsbEntry $usbDisks.Count $effectiveMatchCount
+ if ((-not $firmwareEnumOk) -and $verdict.UsbBootState -eq "SuspectedDisabled") {
+  $verdict.UsbBootState = "UnverifiableAccess"
+  $verdict.UsbBootConfidence = "Unverifiable"
+ }
 
  return [PSCustomObject]@{
   BootMode = $bootModeDiag
+  FirmwareEnumOk = $firmwareEnumOk
   SecureBoot = $secDiag.IsOnOrRisk
   SecureBootState = $secDiag.State
   SecureBootConfidence = $secDiag.Confidence

@@ -17,7 +17,7 @@ if %errorlevel% equ 0 goto :RUN_ELEVATED
 fltmc >nul 2>&1
 if %errorlevel% equ 0 goto :RUN_ELEVATED
 
-"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -Command "$p=$env:SELF_PATH;$a1=[string]$env:SELF_ARG1;$a2=[string]$env:SELF_ARG2;$a3=[string]$env:SELF_ARG3;$a4=[string]$env:SELF_ARG4;$staged=$null;try{$isNet=$p.StartsWith('\\');if(-not $isNet){try{$rt=[IO.Path]::GetPathRoot($p);if($rt -and ([IO.DriveInfo]$rt).DriveType -eq 'Network'){$isNet=$true}}catch{}};$target=$p;if($isNet){$bytes=[IO.File]::ReadAllBytes($p);$dirs=@($env:TEMP,(Join-Path $env:LOCALAPPDATA 'Temp'),(Join-Path $env:PUBLIC 'Documents'))|Where-Object{$_ -and (Test-Path -LiteralPath $_)};foreach($d in $dirs){try{$rt2=[IO.Path]::GetPathRoot($d);if($rt2 -and ([IO.DriveInfo]$rt2).DriveType -eq 'Network'){continue};$cand=Join-Path $d ('OneClick_USB_Stage_'+[guid]::NewGuid().ToString('N')+'.tmp');[IO.File]::WriteAllBytes($cand,$bytes);$staged=$cand;break}catch{}};if(-not $staged){throw 'Cannot stage script from network share to a local temp folder.'};$target=$staged};$q=[string][char]39;$eT=$target.Replace($q,$q+$q);$eO=$p.Replace($q,$q+$q);$e1=$a1.Replace($q,$q+$q);$e2=$a2.Replace($q,$q+$q);$e3=$a3.Replace($q,$q+$q);$e4=$a4.Replace($q,$q+$q);$stFlag=if($staged){'1'}else{'0'};$del=if($staged){'Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue'}else{''};$run='$p='+$q+$eT+$q+';$env:SELF_PATH='+$q+$eO+$q+';$env:SELF_ARG1='+$q+$e1+$q+';$env:SELF_ARG2='+$q+$e2+$q+';$env:SELF_ARG3='+$q+$e3+$q+';$env:SELF_ARG4='+$q+$e4+$q+';$env:ONECLICK_STAGED='+$q+$stFlag+$q+';$env:ONECLICK_UAC_WINDOW='+$q+'1'+$q+';Set-Location (Join-Path $env:SystemRoot '+$q+'System32'+$q+');try{try{$c=[IO.File]::ReadAllText($p,[Text.Encoding]::ASCII)}finally{'+$del+'};Invoke-Expression $c}catch{Write-Host ('+$q+'[FATAL] '+$q+'+$_.Exception.Message) -ForegroundColor Red;Read-Host '+$q+'Press Enter to exit'+$q+'|Out-Null;exit 1}';$b64=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($run));$psExe=Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe';Start-Process -FilePath $psExe -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand',$b64) -Verb RunAs}catch{if($staged){Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue};$ex=$_.Exception;$w32=if($ex -is [System.ComponentModel.Win32Exception]){$ex}elseif($ex.InnerException -is [System.ComponentModel.Win32Exception]){$ex.InnerException}else{$null};if($w32 -and $w32.NativeErrorCode -eq 1223){exit 0};Write-Host ('[UAC/LAUNCH ERROR] '+$ex.Message) -ForegroundColor Red;Read-Host 'Press Enter to exit'|Out-Null;exit 1}"
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -Command "$p=$env:SELF_PATH;$a1=[string]$env:SELF_ARG1;$a2=[string]$env:SELF_ARG2;$a3=[string]$env:SELF_ARG3;$a4=[string]$env:SELF_ARG4;$noP=@($a1,$a2,$a3,$a4)|Where-Object{$_ -match '^(?i)(--no-pause|/no-pause|--nopause|/nopause)$'};$staged=$null;try{$isNet=$p.StartsWith('\\');if(-not $isNet){try{$rt=[IO.Path]::GetPathRoot($p);if($rt -and ([IO.DriveInfo]$rt).DriveType -eq 'Network'){$isNet=$true}}catch{}};$target=$p;if($isNet){$bytes=[IO.File]::ReadAllBytes($p);$dirs=@($env:TEMP,(Join-Path $env:LOCALAPPDATA 'Temp'),(Join-Path $env:PUBLIC 'Documents'))|Where-Object{$_ -and (Test-Path -LiteralPath $_)};foreach($d in $dirs){try{$rt2=[IO.Path]::GetPathRoot($d);if($rt2 -and ([IO.DriveInfo]$rt2).DriveType -eq 'Network'){continue};$cand=Join-Path $d ('OneClick_USB_Stage_'+[guid]::NewGuid().ToString('N')+'.tmp');[IO.File]::WriteAllBytes($cand,$bytes);$staged=$cand;break}catch{}};if(-not $staged){throw 'Cannot stage script from network share to a local temp folder.'};$target=$staged};$q=[string][char]39;$eT=$target.Replace($q,$q+$q);$eO=$p.Replace($q,$q+$q);$e1=$a1.Replace($q,$q+$q);$e2=$a2.Replace($q,$q+$q);$e3=$a3.Replace($q,$q+$q);$e4=$a4.Replace($q,$q+$q);$stFlag=if($staged){'1'}else{'0'};$del=if($staged){'Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue'}else{''};$run='$p='+$q+$eT+$q+';$env:SELF_PATH='+$q+$eO+$q+';$env:SELF_ARG1='+$q+$e1+$q+';$env:SELF_ARG2='+$q+$e2+$q+';$env:SELF_ARG3='+$q+$e3+$q+';$env:SELF_ARG4='+$q+$e4+$q+';$env:ONECLICK_STAGED='+$q+$stFlag+$q+';$env:ONECLICK_UAC_WINDOW='+$q+'1'+$q+';Set-Location (Join-Path $env:SystemRoot '+$q+'System32'+$q+');try{try{$c=[IO.File]::ReadAllText($p,[Text.Encoding]::ASCII)}finally{'+$del+'};Invoke-Expression $c}catch{Write-Host ('+$q+'[FATAL] '+$q+'+$_.Exception.Message) -ForegroundColor Red;Read-Host '+$q+'Press Enter to exit'+$q+'|Out-Null;exit 1}';$b64=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($run));$psExe=Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe';Start-Process -FilePath $psExe -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand',$b64) -Verb RunAs}catch{if($staged){Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue};$ex=$_.Exception;$w32=if($ex -is [System.ComponentModel.Win32Exception]){$ex}elseif($ex.InnerException -is [System.ComponentModel.Win32Exception]){$ex.InnerException}else{$null};if($w32 -and $w32.NativeErrorCode -eq 1223){exit 0};Write-Host ('[UAC/LAUNCH ERROR] '+$ex.Message) -ForegroundColor Red;if(-not $noP){Read-Host 'Press Enter to exit'|Out-Null};exit 1}"
 exit /b %errorlevel%
 
 :RUN_ELEVATED
@@ -44,12 +44,13 @@ $script:ToolVersion = "__TOOL_VERSION__"
 $script:BuildDate = "__BUILD_DATE__"
 $script:BuildCommit = "__BUILD_COMMIT__"
 $script:FirmwareEntryLabel = "OneClick USB Boot"
-$gptEfiGuid = "{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}"
-$gptRecoveryGuid = "{de94bba4-06d1-4d40-a16a-bfd50179d6ac}"
-$gptMsrGuid = "{e3c9e316-0b5c-4db8-817d-f92df00215ae}"
-$mbrEfiFatTypes = @(1, 4, 6, 11, 12, 14, 17, 18, 20, 22, 23, 27, 28, 30, 39, 239)
+$script:GptEfiGuid = "{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}"
+$script:GptRecoveryGuid = "{de94bba4-06d1-4d40-a16a-bfd50179d6ac}"
+$script:GptMsrGuid = "{e3c9e316-0b5c-4db8-817d-f92df00215ae}"
+$script:MbrEfiFatTypes = @(1, 4, 6, 11, 12, 14, 17, 18, 20, 22, 23, 27, 28, 30, 39, 239)
 $script:NativeHelperType = $null
 $script:NativeInitAttempted = $false
+$script:StorageCmdletsCached = $null
 
 # Resolve actual Windows system OEM encoding (reads HKLM NLS OEMCP first so en-US regional format on KO Windows still decodes CP949)
 function Get-SystemOemEncoding {
@@ -106,9 +107,33 @@ function Initialize-NativeHelpers {
   )
   $mbCon.SetImplementationFlags($mbCon.GetMethodImplementationFlags() -bor [System.Reflection.MethodImplAttributes]::PreserveSig)
 
+  $mbPriv = $typBld.DefinePInvokeMethod(
+   "RtlAdjustPrivilege",
+   "ntdll.dll",
+   "Public,Static,PinvokeImpl",
+   [System.Reflection.CallingConventions]::Standard,
+   [int],
+   @([uint32], [bool], [bool], [bool].MakeByRefType()),
+   [System.Runtime.InteropServices.CallingConvention]::Winapi,
+   [System.Runtime.InteropServices.CharSet]::Auto
+  )
+  $mbPriv.SetImplementationFlags($mbPriv.GetMethodImplementationFlags() -bor [System.Reflection.MethodImplAttributes]::PreserveSig)
+
   $script:NativeHelperType = $typBld.CreateType()
  } catch {
   $script:NativeHelperType = $null
+ }
+}
+
+# Enable SeBackupPrivilege(17), SeRestorePrivilege(18), SeShutdownPrivilege(19), and SeSystemEnvironmentPrivilege(22)
+function Enable-FirmwarePrivileges {
+ Initialize-NativeHelpers
+ if (-not $script:NativeHelperType) { return }
+ foreach ($privId in @(17, 18, 19, 22)) {
+  try {
+   $wasEn = $false
+   $null = $script:NativeHelperType::RtlAdjustPrivilege([uint32]$privId, $true, $false, [ref]$wasEn)
+  } catch {}
  }
 }
 
@@ -247,13 +272,19 @@ function Invoke-SafeRebootCore([string]$shutdownArgs) {
 }
 
 function Test-StorageCmdletsAvailable {
+ if ($null -ne $script:StorageCmdletsCached) { return [bool]$script:StorageCmdletsCached }
  try {
   $cmdDisk = Get-Command Get-Disk -ErrorAction SilentlyContinue
   $cmdPart = Get-Command Get-Partition -ErrorAction SilentlyContinue
-  if (-not $cmdDisk -or -not $cmdPart) { return $false }
+  if (-not $cmdDisk -or -not $cmdPart) {
+   $script:StorageCmdletsCached = $false
+   return $false
+  }
   $null = Get-Disk -ErrorAction Stop
+  $script:StorageCmdletsCached = $true
   return $true
  } catch {
+  $script:StorageCmdletsCached = $false
   return $false
  }
 }
@@ -296,17 +327,19 @@ function Parse-BcdFirmwareLines([array]$lines) {
  $reDesc = "^(description|" + (U "\uC124\uBA85") + ")(?:\s+|\s*:\s*)(.+)$"
  $rePath = "^(path|" + (U "\uACBD\uB85C") + ")(?:\s+|\s*:\s*)(.+)$"
  $reDev  = "^(device|" + (U "\uC7A5\uCE58") + ")(?:\s+|\s*:\s*)(.+)$"
+ $reBSeq = "^(?i)bootsequence(?:\s+|\s*:\s*)(\{[^\}]+\})"
 
  foreach ($line in $lines) {
   $trimmed = ([string]$line).Trim()
   if ($trimmed -match "^-{5,}$") {
    if ($currentEntry -and $currentEntry.Identifier) { $entries += $currentEntry }
-   $currentEntry = @{ Identifier = ""; Description = ""; Path = ""; Device = "" }
+   $currentEntry = @{ Identifier = ""; Description = ""; Path = ""; Device = ""; BootSequence = "" }
   } elseif ($currentEntry) {
    if ($trimmed -match $reId) { $currentEntry.Identifier = $matches[2].Trim() }
    elseif ($trimmed -match $reDesc) { $currentEntry.Description = $matches[2].Trim() }
    elseif ($trimmed -match $rePath) { $currentEntry.Path = $matches[2].Trim() }
    elseif ($trimmed -match $reDev) { $currentEntry.Device = $matches[2].Trim() }
+   elseif ($trimmed -match $reBSeq) { $currentEntry.BootSequence = $matches[1].Trim() }
   }
  }
  if ($currentEntry -and $currentEntry.Identifier) { $entries += $currentEntry }

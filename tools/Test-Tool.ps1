@@ -40,6 +40,7 @@ try {
     Invoke-Expression $code
 } finally {
     Remove-Item Env:ONECLICK_USB_TEST_MODE -ErrorAction SilentlyContinue
+    $ErrorActionPreference = "Stop"
 }
 
 # ------------------------------------------------------------------------------
@@ -166,8 +167,8 @@ try {
     $mockPhoenixUsb = [PSCustomObject]@{
         Number = 4; FriendlyName = "Samsung PSSD T7"; Size = 500GB; IsReadOnly = $false
         MockPartitions = @(
-            [PSCustomObject]@{ PartitionNumber = 1; DriveLetter = ""; Size = 512MB; GptType = $gptRecoveryGuid; MbrType = $null; AccessPaths = @(); Guid = ""; MockFileSystem = "FAT32"; MockLabel = "EFI"; MockNtDevice = "partition=\Device\HarddiskVolume11"; MockProbeRoot = $dPeEsp },
-            [PSCustomObject]@{ PartitionNumber = 2; DriveLetter = ""; Size = 4GB; GptType = $gptRecoveryGuid; MbrType = $null; AccessPaths = @(); Guid = ""; MockFileSystem = "NTFS"; MockLabel = "PHOENIXPE"; MockNtDevice = "partition=\Device\HarddiskVolume12"; MockProbeRoot = $dPeWim },
+            [PSCustomObject]@{ PartitionNumber = 1; DriveLetter = ""; Size = 512MB; GptType = $script:GptRecoveryGuid; MbrType = $null; AccessPaths = @(); Guid = ""; MockFileSystem = "FAT32"; MockLabel = "EFI"; MockNtDevice = "partition=\Device\HarddiskVolume11"; MockProbeRoot = $dPeEsp },
+            [PSCustomObject]@{ PartitionNumber = 2; DriveLetter = ""; Size = 4GB; GptType = $script:GptRecoveryGuid; MbrType = $null; AccessPaths = @(); Guid = ""; MockFileSystem = "NTFS"; MockLabel = "PHOENIXPE"; MockNtDevice = "partition=\Device\HarddiskVolume12"; MockProbeRoot = $dPeWim },
             [PSCustomObject]@{ PartitionNumber = 3; DriveLetter = "G"; Size = 495GB; GptType = "{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}"; MbrType = $null; AccessPaths = @(); Guid = ""; MockFileSystem = "exFAT"; MockLabel = "WORK"; MockProbeRoot = $dPeData }
         )
     }
@@ -203,7 +204,7 @@ try {
     $mockMultiVendorUsb = [PSCustomObject]@{
         Number = 6; FriendlyName = "SanDisk Extreme Pro"; Size = 128GB; IsReadOnly = $false
         MockPartitions = @(
-            [PSCustomObject]@{ PartitionNumber = 1; DriveLetter = "E"; Size = 128GB; GptType = $gptEfiGuid; MbrType = $null; AccessPaths = @(); Guid = ""; MockFileSystem = "FAT32"; MockLabel = "MULTIEFI"; MockProbeRoot = $dMultiEfi }
+            [PSCustomObject]@{ PartitionNumber = 1; DriveLetter = "E"; Size = 128GB; GptType = $script:GptEfiGuid; MbrType = $null; AccessPaths = @(); Guid = ""; MockFileSystem = "FAT32"; MockLabel = "MULTIEFI"; MockProbeRoot = $dMultiEfi }
         )
     }
     $infoMultiVen = Get-PhysicalUsbInfo @($mockMultiVendorUsb) @() $false
@@ -297,6 +298,15 @@ try {
     $dryOut = (& { Invoke-DirectBootSilentOrFallback $mockSysHp $decRufusWithNtfsNvram $dryOpts } *>&1 | Out-String -Width 400)
     Assert-True ($dryOut -match "DIRECT_EFI_REGISTER") "Tier 1 NVRAM on NTFS sibling does not bypass higher-scored FAT UEFI_NTFS partition"
 
+    # Rule 2f: Native motherboard PciRoot/USB Tier 2 entry (Device='') IS preferred over synthetic bcdedit /create, and picks BestBootPartNum!
+    $nativeTier2Pair = @(
+        [PSCustomObject]@{ Identifier = "{88881111-1111-1111-1111-111111111111}"; Description = "UEFI: Kingston DataTraveler 3.0, Partition 1"; Device = ""; Path = ""; MatchTier = 2; IsExact = $true },
+        [PSCustomObject]@{ Identifier = "{88882222-2222-2222-2222-222222222222}"; Description = "UEFI: Kingston DataTraveler 3.0, Partition 2"; Device = ""; Path = ""; MatchTier = 2; IsExact = $true }
+    )
+    $decRufusNative = Resolve-UsbBootDecision $mockSysHp $diagCleanUefi $infoRufusSigned $nativeTier2Pair 1
+    $dryNativeOut = (& { Invoke-DirectBootSilentOrFallback $mockSysHp $decRufusNative $dryOpts } *>&1 | Out-String -Width 400)
+    Assert-True ($dryNativeOut -match "NATIVE_NVRAM_BOOTSEQUENCE \(\{88882222-2222-2222-2222-222222222222\}") "Native Tier 2 motherboard USB entry is preferred and selects Partition 2 (FAT UEFI_NTFS)"
+
     # Multi-Boot Manager (rEFInd) detection on single USB -> Rule 3
     $dRefind = Join-Path $tmpRoot "refind_usb"
     New-Item -ItemType Directory -Path "$dRefind\EFI\BOOT" -Force | Out-Null
@@ -305,7 +315,7 @@ try {
     $mockRefindUsb = [PSCustomObject]@{
         Number = 9; FriendlyName = "Lexar JumpDrive"; Size = 32GB; IsReadOnly = $false
         MockPartitions = @(
-            [PSCustomObject]@{ PartitionNumber = 1; DriveLetter = "E"; Size = 32GB; GptType = $gptEfiGuid; MbrType = $null; AccessPaths = @(); Guid = ""; MockFileSystem = "FAT32"; MockLabel = "REFIND"; MockProbeRoot = $dRefind }
+            [PSCustomObject]@{ PartitionNumber = 1; DriveLetter = "E"; Size = 32GB; GptType = $script:GptEfiGuid; MbrType = $null; AccessPaths = @(); Guid = ""; MockFileSystem = "FAT32"; MockLabel = "REFIND"; MockProbeRoot = $dRefind }
         )
     }
     $infoRefind = Get-PhysicalUsbInfo @($mockRefindUsb) @() $false
@@ -329,14 +339,42 @@ try {
     Assert-Eq $dec3c.Rule 3 "Rule 3 when 1 physical USB has multi-boot partitions"
     Assert-Eq $dec3c.ReasonCode "SINGLE_USB_MULTIBOOT" "Rule 3 reason SINGLE_USB_MULTIBOOT"
 
-    # Rule 3d: 1 physical USB matched by 2 distinct exact NVRAM entries -> Multi-Boot!
-    $infoOneClean = Get-PhysicalUsbInfo @($mockPhoenixUsb) @() $false
+    # Rule 3d: 1 single-partition USB matched by 2 distinct UEFI NVRAM loaders -> Multi-Boot!
+    $mockSingleFatUsb = [PSCustomObject]@{
+        Number = 11; FriendlyName = "Crucial X8"; Size = 64GB; IsReadOnly = $false
+        MockPartitions = @(
+            [PSCustomObject]@{ PartitionNumber = 1; DriveLetter = "E"; Size = 64GB; GptType = $script:GptEfiGuid; MbrType = $null; AccessPaths = @(); Guid = ""; MockFileSystem = "FAT32"; MockLabel = "SINGLEFAT"; MockProbeRoot = $dPeEsp }
+        )
+    }
+    $infoSingleFat = Get-PhysicalUsbInfo @($mockSingleFatUsb) @() $false
     $twoNvram = @(
-        [PSCustomObject]@{ Identifier = "{11111111-1111-1111-1111-111111111111}"; Description = "UEFI: Samsung T7, Partition 1"; Device = "partition=\Device\HarddiskVolume11"; Path = "\EFI\BOOT\BOOTX64.EFI"; MatchTier = 1; IsExact = $true },
-        [PSCustomObject]@{ Identifier = "{22222222-2222-2222-2222-222222222222}"; Description = "UEFI: Samsung T7, Partition 2"; Device = "partition=\Device\HarddiskVolume12"; Path = "\EFI\Linux\grubx64.efi"; MatchTier = 1; IsExact = $true }
+        [PSCustomObject]@{ Identifier = "{11111111-1111-1111-1111-111111111111}"; Description = "UEFI: Crucial X8, Partition 1"; Device = "partition=E:"; Path = "\EFI\BOOT\BOOTX64.EFI"; MatchTier = 1; IsExact = $true },
+        [PSCustomObject]@{ Identifier = "{22222222-2222-2222-2222-222222222222}"; Description = "UEFI: Crucial X8 Linux"; Device = "partition=E:"; Path = "\EFI\Linux\grubx64.efi"; MatchTier = 1; IsExact = $true }
     )
-    $dec3d = Resolve-UsbBootDecision $mockSysHp $diagCleanUefi $infoOneClean $twoNvram 1
-    Assert-Eq $dec3d.Rule 3 "Rule 3 when 2 distinct UEFI NVRAM entries match 1 USB"
+    $dec3d = Resolve-UsbBootDecision $mockSysHp $diagCleanUefi $infoSingleFat $twoNvram 1
+    Assert-Eq $dec3d.Rule 3 "Rule 3 when 2 distinct UEFI NVRAM entries match 1 single-partition USB"
+
+    # Rule 2g: CSM board with 1 Legacy BBS placeholder + 1 UEFI entry for the same USB -> Stays Rule 2 and picks UEFI entry!
+    $csmPair = @(
+        [PSCustomObject]@{ Identifier = "{c0001111-1111-1111-1111-111111111111}"; Description = "USB: Crucial X8"; Device = ""; Path = ""; MatchTier = 2; IsExact = $true },
+        [PSCustomObject]@{ Identifier = "{c0002222-2222-2222-2222-222222222222}"; Description = "UEFI: Crucial X8, Partition 1"; Device = ""; Path = ""; MatchTier = 2; IsExact = $true }
+    )
+    $infoSingleFatClean = Get-PhysicalUsbInfo @($mockSingleFatUsb) @() $false
+    $dec2g = Resolve-UsbBootDecision $mockSysSam $diagCleanUefi $infoSingleFatClean $csmPair 1
+    Assert-Eq $dec2g.Rule 2 "CSM board with 1 Legacy BBS + 1 UEFI entry stays Rule 2 Single-Boot"
+    $pickedCsm = Select-PreferredNativeNvramEntry $dec2g.TargetUsb $csmPair $mockSysSam
+    Assert-Eq $pickedCsm.Identifier "{c0002222-2222-2222-2222-222222222222}" "Select-PreferredNativeNvramEntry skips Legacy BBS placeholder and selects UEFI entry"
+
+    # Rule 2h: PhoenixPE 1-FAT-ESP + 1-NTFS-PE USB with 2 AMI UEFI partition entries -> Stays Rule 2 and picks Partition 1!
+    $amiEspPair = @(
+        [PSCustomObject]@{ Identifier = "{d0001111-1111-1111-1111-111111111111}"; Description = "UEFI: Samsung PSSD T7, Partition 1"; Device = ""; Path = ""; MatchTier = 2; IsExact = $true },
+        [PSCustomObject]@{ Identifier = "{d0002222-2222-2222-2222-222222222222}"; Description = "UEFI: Samsung PSSD T7, Partition 2"; Device = ""; Path = ""; MatchTier = 2; IsExact = $true }
+    )
+    $infoPhoenixClean = Get-PhysicalUsbInfo @($mockPhoenixUsb) @() $false
+    $dec2h = Resolve-UsbBootDecision $mockSysSam $diagCleanUefi $infoPhoenixClean $amiEspPair 1
+    Assert-Eq $dec2h.Rule 2 "PhoenixPE 1-ESP + 1-Payload USB with 2 AMI partition entries stays Rule 2"
+    $pickedEsp = Select-PreferredNativeNvramEntry $dec2h.TargetUsb $amiEspPair $mockSysSam
+    Assert-Eq $pickedEsp.Identifier "{d0001111-1111-1111-1111-111111111111}" "PhoenixPE selects Partition 1 (FAT32 ESP) NVRAM entry"
 
     # Rule 4a: BIOS USB Boot Disabled -> BIOS_SETUP
     $infoOneFresh = Get-PhysicalUsbInfo @($mockPhoenixUsb) @() $false
@@ -378,7 +416,7 @@ try {
     Assert-Eq $dec4e.Rule 4 "Rule 4 when Secure Boot is ON with unsigned .efi"
     Assert-Eq $dec4e.ReasonCode "SECUREBOOT_UNSIGNED_EFI" "Rule 4 reason SECUREBOOT_UNSIGNED_EFI"
 
-    # Rule 4f: HP/Dell UEFI with NTFS-only USB (no FAT ESP & 0 NVRAM matches) -> BIOS_SETUP
+    # Rule 4f: HP/Dell/Lenovo UEFI with NTFS-only USB (no FAT ESP & 0 NVRAM matches) -> BIOS_SETUP
     $mockNtfsOnlyUsb = [PSCustomObject]@{
         Number = 8; FriendlyName = "WD Elements"; Size = 64GB; IsReadOnly = $false
         MockPartitions = @(
@@ -390,6 +428,101 @@ try {
     $dec4fSam = Resolve-UsbBootDecision $mockSysSam $diagCleanUefi $infoNtfsOnly @() 1
     Assert-Eq $dec4fHp.Rule 4 "Rule 4 on HP when NTFS-only USB has no FAT ESP and 0 NVRAM matches"
     Assert-Eq $dec4fSam.Rule 2 "Rule 2 on Samsung AMI when NTFS USB is bootable"
+
+    # Rule 4g: Bare exFAT USB without FAT ESP -> Rule 4 on ALL boards (no UEFI firmware boots bare exFAT!)
+    $mockExfatOnlyUsb = [PSCustomObject]@{
+        Number = 10; FriendlyName = "Samsung BAR Plus"; Size = 64GB; IsReadOnly = $false
+        MockPartitions = @(
+            [PSCustomObject]@{ PartitionNumber = 1; DriveLetter = "E"; Size = 64GB; GptType = ""; MbrType = 7; AccessPaths = @(); Guid = ""; MockFileSystem = "exFAT"; MockLabel = "EXFAT_PE"; MockProbeRoot = $dRufMain }
+        )
+    }
+    $infoExfatOnly = Get-PhysicalUsbInfo @($mockExfatOnlyUsb) @() $false
+    $dec4gSam = Resolve-UsbBootDecision $mockSysSam $diagCleanUefi $infoExfatOnly @() 1
+    Assert-Eq $dec4gSam.Rule 4 "Rule 4 on all boards when bare exFAT USB has no FAT ESP"
+    Assert-Eq $dec4gSam.ReasonCode "EXFAT_NO_FAT_ESP" "Rule 4 reason EXFAT_NO_FAT_ESP"
+
+    # Rule 4h: BIOS Fast Boot active with 0 NVRAM matches -> Rule 4 (prevents warm-POST USB skip bounce-back!)
+    $diagFastBoot = [PSCustomObject]@{
+        BootMode = [PSCustomObject]@{ IsUefi = $true; Mode = "UEFI"; CanBootMenu = $true }
+        SecureBootState = "Off"; FastBootWarn = $true; IsConfirmedBlocked = $false; CanBootMenu = $true
+    }
+    $dec4h = Resolve-UsbBootDecision $mockSysHp $diagFastBoot $infoOneFresh @() 1
+    Assert-Eq $dec4h.Rule 4 "Rule 4 when BIOS Fast Boot is active and 0 NVRAM matches exist"
+    Assert-Eq $dec4h.ReasonCode "BIOS_FASTBOOT_ACTIVE" "Rule 4 reason BIOS_FASTBOOT_ACTIVE"
+
+    # Rule 4i: Bounce-back detection when prior 'OneClick USB Boot' entry was skipped by UEFI (bootsequence cleared while USB stayed plugged in)
+    $infoBounced = Get-PhysicalUsbInfo @($mockPhoenixUsb) @() $false
+    $infoBounced.PhysicalUsbList[0].WasPresentAtOsBoot = $true
+    $bouncedBcd = @(
+        @{ Identifier = "{fwbootmgr}"; Description = ""; Device = ""; Path = ""; BootSequence = "" },
+        @{ Identifier = "{99999999-9999-9999-9999-999999999999}"; Description = "OneClick USB Boot"; Device = "partition=\Device\HarddiskVolume11"; Path = "\EFI\BOOT\BOOTX64.EFI"; BootSequence = "" }
+    )
+    Assert-Eq (Test-PreviousDirectBootBounceBack $bouncedBcd $infoBounced.PhysicalUsbList[0] 0) $true "Bounce-back detector catches skipped OneClick USB Boot entry"
+    $infoBounced.PhysicalUsbList[0].PreviousDirectBootSkipped = $true
+    $dec4i = Resolve-UsbBootDecision $mockSysSam $diagCleanUefi $infoBounced @() 1
+    Assert-Eq $dec4i.Rule 4 "Rule 4 when prior direct boot bounced back to Windows"
+    Assert-Eq $dec4i.ReasonCode "PREVIOUS_DIRECT_BOOT_SKIPPED" "Rule 4 reason PREVIOUS_DIRECT_BOOT_SKIPPED"
+
+    # Rule 4j: MBR USB with zero 32-bit disk signature (00 00 00 00) and 0 NVRAM matches -> Rule 4 (MBR_ZERO_SIGNATURE)
+    $mockZeroMbrUsb = [PSCustomObject]@{
+        Number = 12; FriendlyName = "Generic Flash Disk"; Size = 16GB; IsReadOnly = $false; MockZeroMbrSignature = $true
+        MockPartitions = @(
+            [PSCustomObject]@{ PartitionNumber = 1; DriveLetter = "E"; Size = 16GB; GptType = ""; MbrType = 12; AccessPaths = @(); Guid = ""; MockFileSystem = "FAT32"; MockLabel = "BOOTUSB"; MockProbeRoot = $dPeEsp }
+        )
+    }
+    $infoZeroMbr = Get-PhysicalUsbInfo @($mockZeroMbrUsb) @() $false
+    $dec4j = Resolve-UsbBootDecision $mockSysSam $diagCleanUefi $infoZeroMbr @() 1
+    Assert-Eq $dec4j.Rule 4 "Rule 4 when MBR USB has zero disk signature and 0 NVRAM matches"
+    Assert-Eq $dec4j.ReasonCode "MBR_ZERO_SIGNATURE" "Rule 4 reason MBR_ZERO_SIGNATURE"
+
+    # Verify concise Rule 3 & Rule 4 dry-run UX notices include destination and key guides
+    $mockSysHpFull = [PSCustomObject]@{ Vendor = "HP"; HintVendor = "HP"; ModelName = "HP G9"; BootMenuKey = "F9"; BiosSetupKey = "F10"; BiosSaveKey = "F10"; BiosShortAction = "USB Storage Boot ON" }
+    $r3NoticeOut = (& { Invoke-BootMenuRebootWithNotice $mockSysHpFull $dec3a $dryOpts } *>&1 | Out-String -Width 400)
+    Assert-True ($r3NoticeOut -match "Windows" -and $r3NoticeOut -match "\[F9\]") "Rule 3 notice shows Windows Advanced Boot destination and [F9] motherboard boot menu key"
+    $r4NoticeOut = (& { Invoke-BiosSetupRebootWithNotice $mockSysHpFull $dec4h.Title $dec4h.Detail $dryOpts } *>&1 | Out-String -Width 400)
+    Assert-True ($r4NoticeOut -match "BIOS" -and $r4NoticeOut -match "\[F10\]" -and $r4NoticeOut -match "\[F9\]") "Rule 4 notice shows BIOS Setup destination, [F10] save key, and [F9] boot menu key"
+
+    # Mocked Direct EFI Registration pipeline: verify /addlast + read-back verification + 'device=unknown' rejection
+    $origNativeOem = ${function:Invoke-NativeOem}
+    $origNewFwObj = ${function:New-FirmwareApplicationBcdObject}
+    try {
+        $script:MockBcdCalls = New-Object System.Collections.ArrayList
+        $script:MockReadbackUnknown = $false
+        function New-FirmwareApplicationBcdObject([string]$entryLabel) {
+            [void]$script:MockBcdCalls.Add("CREATE:$entryLabel")
+            return [PSCustomObject]@{ Success = $true; Guid = "{abcd1234-1234-1234-1234-1234567890ab}"; Error = "" }
+        }
+        function Invoke-NativeOem([string]$fileName, [string]$arguments = "", [string]$stdinText = $null, [int]$timeoutMs = 30000) {
+            [void]$script:MockBcdCalls.Add("$fileName|$arguments|$stdinText|$timeoutMs")
+            if ($arguments -eq "/enum {abcd1234-1234-1234-1234-1234567890ab}") {
+                $devVal = if ($script:MockReadbackUnknown) { "unknown" } else { "partition=E:" }
+                return [PSCustomObject]@{
+                    ExitCode = 0; StdOut = ""; StdErr = ""
+                    Lines = @("---------------------", "identifier              {abcd1234-1234-1234-1234-1234567890ab}", "device                  $devVal", "path                    \EFI\BOOT\BOOTX64.EFI", "description             OneClick USB Boot")
+                }
+            }
+            if ($arguments -eq "/enum {fwbootmgr}") {
+                return [PSCustomObject]@{
+                    ExitCode = 0; StdOut = ""; StdErr = ""
+                    Lines = @("---------------------", "identifier              {fwbootmgr}", "bootsequence            {abcd1234-1234-1234-1234-1234567890ab}")
+                }
+            }
+            return [PSCustomObject]@{ ExitCode = 0; StdOut = ""; StdErr = ""; Lines = @() }
+        }
+
+        $regOk = Invoke-DirectUsbEfiBootSetup $infoSingleFat.PhysicalUsbList[0] $true
+        Assert-Eq $regOk.Success $true "Invoke-DirectUsbEfiBootSetup succeeds when device & bootsequence read-back pass"
+        Assert-True (($script:MockBcdCalls -join "`n") -match "displayorder \{abcd1234-1234-1234-1234-1234567890ab\} /addlast") "Invoke-DirectUsbEfiBootSetup adds entry via /addlast for orphan-GC protection"
+
+        $script:MockBcdCalls.Clear()
+        $script:MockReadbackUnknown = $true
+        $regBad = Invoke-DirectUsbEfiBootSetup $infoSingleFat.PhysicalUsbList[0] $false
+        Assert-Eq $regBad.Success $false "Invoke-DirectUsbEfiBootSetup rejects entry when BCD read-back returns device=unknown"
+        Assert-True (($script:MockBcdCalls -join "`n") -match "/delete \{abcd1234-1234-1234-1234-1234567890ab\} /f") "Invoke-DirectUsbEfiBootSetup cleans up broken GUID on read-back failure"
+    } finally {
+        ${function:Invoke-NativeOem} = $origNativeOem
+        ${function:New-FirmwareApplicationBcdObject} = $origNewFwObj
+    }
 } finally {
     Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
@@ -416,6 +549,9 @@ $dellDiag = Resolve-DellBiosDiagnostics $dellMock
 Assert-Eq $dellDiag.UsbState "Enabled" "Dell numeric enum mapped to Enabled"
 Assert-Eq $dellDiag.FastBootWarn $true "Dell Fastboot=Minimal triggers warning"
 
+$optsDefault = Parse-CliOptions @()
+Assert-Eq $optsDefault.DelaySeconds 7 "Default countdown is 7 seconds"
+
 $opts1 = Parse-CliOptions @("--dry-run", "--delay", "3", "--no-pause")
 Assert-Eq $opts1.DryRun $true "CLI --dry-run parsed"
 Assert-Eq $opts1.DelaySeconds 3 "CLI --delay 3 parsed"
@@ -441,7 +577,6 @@ if (Test-Path -LiteralPath $winBootMgfw) {
     Assert-Eq (Get-EfiSecureBootSignStatus $winBootMgfw) "SignedWindowsPca" "Windows bootmgfw.efi verified as SignedWindowsPca"
 }
 
-$psExe = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
 $helpRun = Invoke-NativeOem "cmd.exe" ('/c ""' + $batPath + '" --help"')
 Assert-Eq $helpRun.ExitCode 0 "OneClick_USB_Boot.bat --help exits 0"
 Assert-True (($helpRun.StdOut + $helpRun.StdErr) -match "OneClick USB Booting Helper") "OneClick_USB_Boot.bat --help prints header"
@@ -481,6 +616,45 @@ foreach ($fd in $funcDefs) {
     }
 }
 Assert-Eq $unusedParams.Count 0 ("Zero unused function parameters" + $(if ($unusedParams.Count -gt 0) { ": " + ($unusedParams -join ", ") } else { "" }))
+
+# Check PSUseDeclaredVarsMoreThanAssignments across ALL .ps1 and .bat files in the repository!
+$unusedVars = @()
+$allRepoScripts = @(Get-ChildItem -Path $repoRoot -Recurse -Include *.ps1, *.bat)
+foreach ($sf in $allRepoScripts) {
+    $sTxt = [System.IO.File]::ReadAllText($sf.FullName, [System.Text.Encoding]::UTF8)
+    $sTok = $null; $sErr = $null
+    $sAst = [System.Management.Automation.Language.Parser]::ParseInput($sTxt, [ref]$sTok, [ref]$sErr)
+    $scopeBlocks = @($sAst) + @($sAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.ScriptBlockAst] -and $n -ne $sAst }, $true))
+    foreach ($sb in $scopeBlocks) {
+        $sbAssigns = $sb.FindAll({
+            param($n)
+            if (-not ($n -is [System.Management.Automation.Language.AssignmentStatementAst])) { return $false }
+            $p = $n.Parent
+            while ($p -and $p -ne $sb) {
+                if ($p -is [System.Management.Automation.Language.ScriptBlockAst]) { return $false }
+                $p = $p.Parent
+            }
+            return $true
+        }, $true)
+        $sbVars = $sb.FindAll({ param($n) $n -is [System.Management.Automation.Language.VariableExpressionAst] }, $true)
+        foreach ($as in $sbAssigns) {
+            if ($as.Left -is [System.Management.Automation.Language.VariableExpressionAst]) {
+                $vp = $as.Left.VariablePath
+                if ($vp.IsGlobal -or $vp.IsScript -or $vp.IsDriveQualified) { continue }
+                $vn = $vp.UserPath
+                if ($vn -in @("null", "ErrorActionPreference")) { continue }
+                $reads = @($sbVars | Where-Object {
+                    $_.VariablePath.UserPath -ieq $vn -and
+                    -not ($_.Parent -is [System.Management.Automation.Language.AssignmentStatementAst] -and $_.Parent.Left -eq $_ -and $_.Parent.Operator -eq "Equals")
+                })
+                if ($reads.Count -eq 0) {
+                    $unusedVars += "$($sf.Name):$($as.Extent.StartLineNumber)(`$$vn)"
+                }
+            }
+        }
+    }
+}
+Assert-Eq $unusedVars.Count 0 ("Zero assigned-but-unused variables across all repo files" + $(if ($unusedVars.Count -gt 0) { ": " + ($unusedVars -join ", ") } else { "" }))
 
 Write-Host "`n==================================================================" -ForegroundColor Cyan
 if ($script:Failed -gt 0) {
