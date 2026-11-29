@@ -91,36 +91,83 @@ function Resolve-HospitalModelProfile([string]$vendor, [string]$hintVendor, [str
  }
 }
 
-function Get-SystemInfo {
- $cs = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction SilentlyContinue
- $csp = Get-CimInstance -ClassName Win32_ComputerSystemProduct -ErrorAction SilentlyContinue
- $bb = Get-CimInstance -ClassName Win32_BaseBoard -ErrorAction SilentlyContinue
- $bios = Get-CimInstance -ClassName Win32_BIOS -ErrorAction SilentlyContinue
- $cpuObj = Get-CimInstance -ClassName Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1
+function ConvertFrom-RawSmbios([byte[]]$data) {
+ $result = @{}
+ if (-not $data -or $data.Length -lt 8) { return $result }
+ $length = [BitConverter]::ToUInt32($data, 4)
+ if ($length -gt ($data.Length - 8)) { return $result }
+ $limit = 8 + [int]$length
+ $fields = @{
+  0 = @{ BIOSVendor = 4; BIOSVersion = 5 }
+  1 = @{ SystemManufacturer = 4; SystemProductName = 5; SystemVersion = 6; SystemFamily = 26 }
+  2 = @{ BaseBoardManufacturer = 4; BaseBoardProduct = 5 }
+ }
+ $offset = 8
+ while ($offset + 4 -le $limit) {
+  $recordType = [int]$data[$offset]
+  $recordLength = [int]$data[$offset + 1]
+  $stringStart = $offset + $recordLength
+  if ($recordType -eq 127 -or $recordLength -lt 4 -or $stringStart + 1 -ge $limit) { break }
+  $end = $stringStart
+  while ($end + 1 -lt $limit -and ($data[$end] -ne 0 -or $data[$end + 1] -ne 0)) { $end++ }
+  if ($end + 1 -ge $limit) { break }
+  if ($fields.ContainsKey($recordType) -and $end -gt $stringStart) {
+   $strings = [Text.Encoding]::UTF8.GetString($data, $stringStart, $end - $stringStart).Split([char]0)
+   foreach ($field in $fields[$recordType].GetEnumerator()) {
+    if ($field.Value -ge $recordLength -or $result.ContainsKey($field.Key)) { continue }
+    $index = [int]$data[$offset + $field.Value]
+    if ($index -gt 0 -and $index -le $strings.Length) { $result[$field.Key] = $strings[$index - 1].Trim() }
+   }
+  }
+  $offset = $end + 2
+ }
+ return $result
+}
 
- $regSysMan = ""; $regSysProd = ""; $regSysFam = ""; $regBbProd = ""
+function Get-SmbiosSystemInfo {
+ Initialize-NativeHelpers
+ if (-not $script:NativeHelperType) { return @{} }
+ $buffer = [IntPtr]::Zero
  try {
-  $rb = Get-ItemProperty -Path "HKLM:\HARDWARE\DESCRIPTION\System\BIOS" -ErrorAction Stop
-  $regSysMan = [string]$rb.SystemManufacturer
-  $regSysProd = [string]$rb.SystemProductName
-  $regSysFam = [string]$rb.SystemFamily
-  $regBbProd = [string]$rb.BaseBoardProduct
+  $provider = [uint32]0x52534D42 # 'RSMB'
+  $size = $script:NativeHelperType::GetSystemFirmwareTable($provider, 0, $buffer, 0)
+  if ($size -lt 8 -or $size -gt 16MB) { return @{} }
+  $buffer = [Runtime.InteropServices.Marshal]::AllocHGlobal([int]$size)
+  $read = $script:NativeHelperType::GetSystemFirmwareTable($provider, 0, $buffer, $size)
+  if ($read -lt 8 -or $read -gt $size) { return @{} }
+  $bytes = New-Object byte[] $read
+  [Runtime.InteropServices.Marshal]::Copy($buffer, $bytes, 0, [int]$read)
+  return (ConvertFrom-RawSmbios $bytes)
+ } catch {
+  return @{}
+ } finally {
+  if ($buffer -ne [IntPtr]::Zero) { [Runtime.InteropServices.Marshal]::FreeHGlobal($buffer) }
+ }
+}
+
+function Get-SystemInfo {
+ $smbios = Get-SmbiosSystemInfo
+ $rb = $null
+ $cpuName = ""
+ try { $rb = Get-ItemProperty -Path "HKLM:\HARDWARE\DESCRIPTION\System\BIOS" -ErrorAction Stop } catch {}
+ try {
+  $cpu = Get-ItemProperty -LiteralPath "HKLM:\HARDWARE\DESCRIPTION\System\CentralProcessor\0" -Name ProcessorNameString -ErrorAction Stop
+  $cpuName = ([string]$cpu.ProcessorNameString).Trim()
  } catch {}
 
- $csMan = if ($cs -and $cs.Manufacturer) { [string]$cs.Manufacturer } else { $regSysMan }
- $bbMan = [string]$bb.Manufacturer
- $biosMan = [string]$bios.Manufacturer
- $cspVen = if ($csp -and $csp.Vendor) { [string]$csp.Vendor } else { "" }
- $rawVendor = "$csMan $cspVen $bbMan $biosMan".Trim()
+ $vendorCandidates = @(
+  $rb.SystemManufacturer, $smbios.SystemManufacturer,
+  $rb.BaseBoardManufacturer, $smbios.BaseBoardManufacturer,
+  $rb.BIOSVendor, $smbios.BIOSVendor
+ )
+ $rawVendor = (($vendorCandidates | Where-Object { $_ } | Select-Object -Unique) -join " ").Trim()
 
  $placeholderRe = "^(?i)(System Product Name|To be filled.*|Default string|All Series|Not Specified|None|OEM|Desktop|Samsung Desktop System|HP Desktop|Dell System|Standard PC.*)$"
  $modelCandidates = @(
-  $(if ($cs) { [string]$cs.Model } else { "" }),
-  $regSysProd,
-  $(if ($csp) { [string]$csp.Name } else { "" }),
-  $(if ($csp) { [string]$csp.Version } else { "" }),
-  $(if ($cs) { [string]$cs.SystemFamily } else { $regSysFam }),
-  $(if ($bb) { [string]$bb.Product } else { $regBbProd })
+  $rb.SystemProductName, $smbios.SystemProductName,
+  $rb.SystemVersion, $smbios.SystemVersion,
+  $rb.SystemFamily, $smbios.SystemFamily,
+  $rb.BaseBoardProduct, $smbios.BaseBoardProduct
  )
  $modelName = "Desktop PC"
  foreach ($mc in $modelCandidates) {
@@ -131,7 +178,7 @@ function Get-SystemInfo {
  }
 
  $vendor = "Standard"
- foreach ($src in @($csMan, $regSysMan, $cspVen, $bbMan, $biosMan, $modelName)) {
+ foreach ($src in @($vendorCandidates + $modelName)) {
   if (-not $src) { continue }
   if ($src -match "(?i)Samsung|\bSEC\b|\bDB400T|\bDM500T") { $vendor = "Samsung"; break }
   if ($src -match "(?i)\bHP\b|Hewlett-Packard|HP Inc|\bProDesk\b|\bEliteDesk\b|\bElite\s+Tower\b") { $vendor = "HP"; break }
@@ -149,7 +196,6 @@ function Get-SystemInfo {
   elseif ($rawVendor -match "(?i)Microsoft Corporation" -and $modelName -match "(?i)Surface") { $hintVendor = "Surface" }
  }
 
- $cpuName = if ($cpuObj -and $cpuObj.Name) { ([string]$cpuObj.Name).Trim() } else { "" }
  $hospProf = Resolve-HospitalModelProfile $vendor $hintVendor $modelName $cpuName ([string]$env:COMPUTERNAME)
  if ($vendor -eq "Standard" -and $hospProf.EffectiveVendor -in @("Samsung","HP","Dell")) {
   $vendor = $hospProf.EffectiveVendor
@@ -245,7 +291,7 @@ function Get-SystemInfo {
   GenFamily = $hospProf.GenFamily
   CpuName = $cpuName
   RawVendor = $rawVendor
-  BiosVersion = [string]$bios.SMBIOSBIOSVersion
+  BiosVersion = if ($rb.BIOSVersion) { [string]$rb.BIOSVersion } else { [string]$smbios.BIOSVersion }
   BiosHint = $vendorBiosHint
   BiosGuideShort = $biosGuideShort
   BootMenuKey = $bootMenuKey
@@ -256,7 +302,8 @@ function Get-SystemInfo {
 }
 
 # Cross-verify UEFI vs Legacy boot mode AND WinRE Advanced Boot Menu availability
-function Get-BootModeDiagnostics {
+function Get-BootModeDiagnostics($inventory = $null) {
+ $apiSignal = "Unknown"
  $bcdSignal = "Unknown"
  $regSignal = "Unknown"
  $diskSignal = "Unknown"
@@ -264,8 +311,22 @@ function Get-BootModeDiagnostics {
  $recoveryDisabled = $false
  $signals = New-Object System.Collections.ArrayList
 
+ Initialize-NativeHelpers
+ if ($script:NativeHelperType) {
+  try {
+   $firmwareType = [uint32]0
+   if ($script:NativeHelperType::GetFirmwareType([ref]$firmwareType)) {
+    if ($firmwareType -eq 2) { $apiSignal = "UEFI" }
+    elseif ($firmwareType -eq 1) { $apiSignal = "Legacy" }
+   }
+  } catch {}
+ }
+ [void]$signals.Add(("GetFirmwareType = " + $apiSignal))
+
  $res = Invoke-NativeOem "bcdedit.exe" "/enum {current}"
- foreach ($line in $res.Lines) {
+ $bcdCurrentReadOk = ($res.ExitCode -eq 0)
+ $bcdLines = if ($bcdCurrentReadOk) { $res.Lines }
+ foreach ($line in $bcdLines) {
   $s = [string]$line
   $t = $s.Trim()
   if ($bcdSignal -eq "Unknown") {
@@ -281,14 +342,17 @@ function Get-BootModeDiagnostics {
  }
  [void]$signals.Add(("bcdedit /enum {current} = " + $bcdSignal))
 
- $reagentExists = $false
+ $reagentEnabled = $false
  $reagentDisabled = $false
  try {
   $reXmlPath = Join-Path $env:SystemRoot "System32\Recovery\ReAgent.xml"
   if (Test-Path -LiteralPath $reXmlPath) {
-   $reagentExists = $true
-   $reTxt = [System.IO.File]::ReadAllText($reXmlPath)
-   if ($reTxt -match '<InstallState\s+state="0"\s*/>') { $reagentDisabled = $true }
+   $reXml = New-Object System.Xml.XmlDocument
+   $reXml.XmlResolver = $null
+   $reXml.Load($reXmlPath)
+   $installState = $reXml.SelectSingleNode("/WindowsRE/InstallState/@state")
+   $reagentDisabled = ($installState -and $installState.Value -eq "0")
+   $reagentEnabled = ($installState -and $installState.Value -eq "1")
   }
  } catch {}
 
@@ -309,27 +373,21 @@ function Get-BootModeDiagnostics {
  [void]$signals.Add(("Registry Firmware = " + $regSignal + " (" + $regSource + ")"))
 
  try {
-  if (Test-StorageCmdletsAvailable) {
-   $bootDiskObj = Get-Disk -ErrorAction Stop | Where-Object { $_.IsBoot } | Select-Object -First 1
-   if (-not $bootDiskObj) {
-    $sysLtr = if ($env:SystemDrive -and $env:SystemDrive -match "^([A-Za-z]):") { $matches[1] } else { "C" }
-    $sysPart = Get-Partition -DriveLetter $sysLtr -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($sysPart) {
-     $bootDiskObj = Get-Disk -Number $sysPart.DiskNumber -ErrorAction SilentlyContinue
-    }
-   }
-   if ($bootDiskObj) {
-    $ps = [string]$bootDiskObj.PartitionStyle
-    if ($ps -eq "GPT") { $diskSignal = "UEFI" }
-    elseif ($ps -eq "MBR") { $diskSignal = "Legacy" }
-   }
+  if (-not $inventory) { $inventory = Get-DiskInventory }
+  $osDisks = @(Get-DiskNumbersForPath ($env:SystemDrive + "\") $inventory)
+  if ($osDisks.Count -eq 1) {
+   $diskNumber = $osDisks[0]
+   $null = Get-DiskPartitionsNormalized $diskNumber $inventory
+   $bootDiskObj = $inventory.Disks | Where-Object { $_.Number -eq $diskNumber } | Select-Object -First 1
+   if ($bootDiskObj.PartitionStyle -eq "GPT") { $diskSignal = "UEFI" }
+   elseif ($bootDiskObj.PartitionStyle -eq "MBR") { $diskSignal = "Legacy" }
   }
  } catch {}
  [void]$signals.Add(("Boot Disk PartitionStyle = " + $diskSignal))
 
  $uefiCount = 0
  $legacyCount = 0
- foreach ($sig in @($bcdSignal, $regSignal, $diskSignal)) {
+ foreach ($sig in @($apiSignal, $bcdSignal, $regSignal, $diskSignal)) {
   if ($sig -eq "UEFI") { $uefiCount++ }
   elseif ($sig -eq "Legacy") { $legacyCount++ }
  }
@@ -337,7 +395,7 @@ function Get-BootModeDiagnostics {
  $mode = "Unknown"
  $confidence = "Unverifiable"
  if ($uefiCount -gt 0 -and $legacyCount -gt 0) {
-  $mode = if ($bcdSignal -ne "Unknown") { $bcdSignal } elseif ($uefiCount -ge $legacyCount) { "UEFI" } else { "Legacy" }
+  $mode = if ($apiSignal -ne "Unknown") { $apiSignal } elseif ($bcdSignal -ne "Unknown") { $bcdSignal } elseif ($uefiCount -ge $legacyCount) { "UEFI" } else { "Legacy" }
   $confidence = "Conflict"
  } elseif ($uefiCount -gt 0) {
   $mode = "UEFI"
@@ -348,11 +406,10 @@ function Get-BootModeDiagnostics {
  }
 
  $isUefi = ($mode -eq "UEFI")
- $bcdCurrentReadOk = ($res.ExitCode -eq 0)
  $winReReady = if ($bcdCurrentReadOk) {
   $hasRecoverySeq -and (-not $recoveryDisabled) -and (-not $reagentDisabled)
  } else {
-  $reagentExists -and (-not $reagentDisabled)
+  $reagentEnabled
  }
  $canWinReBootMenu = $isUefi -and $winReReady
 
@@ -360,6 +417,7 @@ function Get-BootModeDiagnostics {
   IsUefi = $isUefi
   Mode = $mode
   Confidence = $confidence
+  ApiSignal = $apiSignal
   BcdSignal = $bcdSignal
   RegSignal = $regSignal
   DiskSignal = $diskSignal
@@ -685,20 +743,14 @@ function Resolve-LenovoBiosDiagnostics([array]$lenovoSettings) {
  }
 }
 
-function Resolve-SecureBootCrossCheck([string]$apiSignal, [string]$regSignal, [string]$wmiSignal, [string]$dgSignal = "Unavailable", [bool]$isLegacyMode = $false) {
+function Resolve-SecureBootCrossCheck([string]$apiSignal, [string]$regSignal, [bool]$isLegacyMode = $false) {
  $signals = New-Object System.Collections.ArrayList
  [void]$signals.Add(("Confirm-SecureBootUEFI = " + $apiSignal))
  [void]$signals.Add(("Registry UEFISecureBootEnabled = " + $regSignal))
- if ($dgSignal -and $dgSignal -ne "Unavailable") {
-  [void]$signals.Add(("Win32_DeviceGuard SecureBoot = " + $dgSignal))
- }
- if ($wmiSignal -and $wmiSignal -ne "Unavailable") {
-  [void]$signals.Add(("Vendor WMI SecureBoot = " + $wmiSignal))
- }
 
  $onCount = 0
  $offCount = 0
- foreach ($s in @($apiSignal, $regSignal, $dgSignal, $wmiSignal)) {
+ foreach ($s in @($apiSignal, $regSignal)) {
   if ($s -eq "On") { $onCount++ }
   elseif ($s -eq "Off") { $offCount++ }
  }
@@ -792,7 +844,7 @@ function Resolve-BiosCrossCheckVerdict(
  }
 }
 
-function Get-BiosDiagnostics($sysInfo, [array]$usbDisks, [array]$bcdEntries, [int]$matchedNvramCount = -1, [bool]$firmwareEnumOk = $true) {
+function Get-BiosDiagnostics($sysInfo, [array]$usbDisks, [array]$bcdEntries, [int]$matchedNvramCount = -1, [bool]$firmwareEnumOk = $true, $inventory = $null) {
  $vendor = $sysInfo.Vendor
  $koBootMgr = U "Windows \uBD80\uD305 \uAD00\uB9AC\uC790"
  $unknownDevRe = "^(?i)(unknown|" + (U "\uC54C\s*\uC218\s*\uC5C6\uC74C") + ")(\s|$)"
@@ -828,7 +880,7 @@ function Get-BiosDiagnostics($sysInfo, [array]$usbDisks, [array]$bcdEntries, [in
  $nvramHasStrictUsbEntry = ($nvramUsbEntries.Count -gt 0 -or $matchedNvramCount -gt 0)
  $effectiveMatchCount = if ($matchedNvramCount -ge 0) { $matchedNvramCount } else { $nvramUsbEntries.Count }
 
- $bootModeDiag = Get-BootModeDiagnostics
+ $bootModeDiag = Get-BootModeDiagnostics $inventory
  $evidence = New-Object System.Collections.ArrayList
  foreach ($bs in $bootModeDiag.Signals) { [void]$evidence.Add(("BootMode: " + $bs)) }
 
@@ -836,7 +888,6 @@ function Get-BiosDiagnostics($sysInfo, [array]$usbDisks, [array]$bcdEntries, [in
  $wmiDetail = ""
  $fastBootWarn = $false
  $fastBootDetail = ""
- $secWmiSignal = "Unavailable"
  $thirdPartyCaDisabled = $false
  $portWarn = $false
  $portDetail = ""
@@ -860,7 +911,6 @@ function Get-BiosDiagnostics($sysInfo, [array]$usbDisks, [array]$bcdEntries, [in
    $wmiDetail = $hpRes.UsbDetail
    $fastBootWarn = $hpRes.FastBootWarn
    $fastBootDetail = $hpRes.FastBootDetail
-   $secWmiSignal = $hpRes.SecureBootWmi
    $thirdPartyCaDisabled = [bool]$hpRes.ThirdPartyCaDisabled
    $portWarn = $hpRes.PortWarn
    $portDetail = $hpRes.PortDetail
@@ -885,7 +935,6 @@ function Get-BiosDiagnostics($sysInfo, [array]$usbDisks, [array]$bcdEntries, [in
     $fastBootWarn = $true
     $fastBootDetail = "Dell WMI: Fastboot = Auto"
    }
-   $secWmiSignal = $dellRes.SecureBootWmi
    $thirdPartyCaDisabled = [bool]$dellRes.ThirdPartyCaDisabled
    $portWarn = $dellRes.PortWarn
    $portDetail = $dellRes.PortDetail
@@ -900,7 +949,7 @@ function Get-BiosDiagnostics($sysInfo, [array]$usbDisks, [array]$bcdEntries, [in
   if ($lenRaw.Count -gt 0) {
    $lenRes = Resolve-LenovoBiosDiagnostics $lenRaw
    if ($lenRes.UsbState -ne "Unknown") { $wmiState = $lenRes.UsbState; $wmiDetail = $lenRes.UsbDetail }
-   $fastBootWarn = $lenRes.FastBootWarn; $fastBootDetail = $lenRes.FastBootDetail; $secWmiSignal = $lenRes.SecureBootWmi
+   $fastBootWarn = $lenRes.FastBootWarn; $fastBootDetail = $lenRes.FastBootDetail
    foreach ($ev in $lenRes.Evidence) { [void]$evidence.Add($ev) }
   }
  }
@@ -908,30 +957,19 @@ function Get-BiosDiagnostics($sysInfo, [array]$usbDisks, [array]$bcdEntries, [in
  $secApi = "Unavailable"
  try {
   $sbVal = Confirm-SecureBootUEFI -ErrorAction Stop
-  $secApi = if ($sbVal) { "On" } else { "Off" }
+  if ($sbVal -is [bool]) { $secApi = if ($sbVal) { "On" } else { "Off" } }
  } catch {
   $secApi = "Unavailable"
  }
  $secReg = "Unavailable"
  try {
   $regSb = (Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot\State" -Name "UEFISecureBootEnabled" -ErrorAction Stop).UEFISecureBootEnabled
-  if ([int]$regSb -eq 1) { $secReg = "On" }
-  elseif ([int]$regSb -eq 0) { $secReg = "Off" }
+  if ($null -ne $regSb -and $regSb -eq 1) { $secReg = "On" }
+  elseif ($null -ne $regSb -and $regSb -eq 0) { $secReg = "Off" }
  } catch {}
- $secDg = "Unavailable"
- if ($bootModeDiag.IsUefi) {
-  try {
-   $dg = Get-CimInstance -Namespace "root\Microsoft\Windows\DeviceGuard" -ClassName "Win32_DeviceGuard" -ErrorAction Stop | Select-Object -First 1
-   if ($dg -and $dg.AvailableSecurityProperties) {
-    $props = @($dg.AvailableSecurityProperties | ForEach-Object { [int]$_ })
-    if ($props -contains 2) { $secDg = "On" }
-    elseif ($props.Count -gt 0 -and ($props -notcontains 0)) { $secDg = "Off" }
-   }
-  } catch {}
- }
 
  $isLegMode = ($bootModeDiag.Mode -eq "Legacy")
- $secDiag = Resolve-SecureBootCrossCheck $secApi $secReg $secWmiSignal $secDg $isLegMode
+ $secDiag = Resolve-SecureBootCrossCheck $secApi $secReg $isLegMode
  foreach ($ss in $secDiag.Signals) { [void]$evidence.Add(("SecureBoot: " + $ss)) }
 
  $verdict = Resolve-BiosCrossCheckVerdict `

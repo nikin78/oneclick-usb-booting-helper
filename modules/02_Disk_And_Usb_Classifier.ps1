@@ -31,7 +31,7 @@ namespace OneClickStorage
   public string ContainerId = "";
   public string BusType = "Unknown";
   public bool UsbAncestor;
-  public bool WasPresentAtOsBoot;
+  public string ArrivalState = "Unknown";
   public bool IsRemovable;
   public bool IsReadOnly;
   public bool IsOnline = true;
@@ -178,6 +178,65 @@ namespace OneClickStorage
   [DllImport("kernel32.dll")]
   public static extern uint GetLogicalDrives();
 
+  [StructLayout(LayoutKind.Sequential)]
+  private struct NetResource
+  {
+   public uint Scope, Type, DisplayType, Usage;
+   public IntPtr LocalName, RemoteName, Comment, Provider;
+  }
+
+  [DllImport("mpr.dll", ExactSpelling = true)]
+  private static extern uint WNetOpenEnumW(uint scope, uint type, uint usage, IntPtr resource, out IntPtr handle);
+
+  [DllImport("mpr.dll", ExactSpelling = true)]
+  private static extern uint WNetEnumResourceW(IntPtr handle, ref uint count, IntPtr buffer, ref uint size);
+
+  [DllImport("mpr.dll")]
+  private static extern uint WNetCloseEnum(IntPtr handle);
+
+  public static string[] ReadNetworkDriveLetters()
+  {
+   List<string> letters = new List<string>();
+   int entrySize = Marshal.SizeOf(typeof(NetResource));
+   // RESOURCE_CONNECTED and RESOURCE_REMEMBERED in the caller's logon session.
+   foreach (uint scope in new uint[] { 1, 3 })
+   {
+    IntPtr handle;
+    if (WNetOpenEnumW(scope, 1, 0, IntPtr.Zero, out handle) != 0) continue;
+    IntPtr buffer = IntPtr.Zero;
+    try
+    {
+     uint capacity = 16384;
+     buffer = Marshal.AllocHGlobal((int)capacity);
+     while (true)
+     {
+      uint count = uint.MaxValue;
+      uint size = capacity;
+      uint result = WNetEnumResourceW(handle, ref count, buffer, ref size);
+      if (result == 234 && size > capacity && size <= 1048576)
+      {
+       buffer = Marshal.ReAllocHGlobal(buffer, (IntPtr)(int)size);
+       capacity = size;
+       continue;
+      }
+      if (result != 0 || count == 0 || count > capacity / entrySize) break;
+      for (int index = 0; index < count; index++)
+      {
+       NetResource entry = (NetResource)Marshal.PtrToStructure(IntPtr.Add(buffer, index * entrySize), typeof(NetResource));
+       string localName = Marshal.PtrToStringUni(entry.LocalName);
+       if (!String.IsNullOrEmpty(localName)) letters.Add(localName);
+      }
+     }
+    }
+    finally
+    {
+     if (buffer != IntPtr.Zero) Marshal.FreeHGlobal(buffer);
+     WNetCloseEnum(handle);
+    }
+   }
+   return letters.ToArray();
+  }
+
   [DllImport("kernel32.dll")]
   private static extern bool SetThreadErrorMode(uint mode, out uint oldMode);
 
@@ -237,7 +296,15 @@ namespace OneClickStorage
    return data;
   }
 
-  private static void ReadPnp(Disk disk, uint node, DateTime bootCutoff)
+  public static string ClassifyArrival(long arrivalFileTime, long bootFileTime, long nowFileTime)
+  {
+   if (arrivalFileTime <= 0 || bootFileTime <= 0 || bootFileTime > nowFileTime || arrivalFileTime > nowFileTime)
+    return "Unknown";
+   // Allow PnP enumeration to finish for devices connected while Windows starts.
+   return arrivalFileTime - bootFileTime <= 45 * TimeSpan.TicksPerSecond ? "AtBoot" : "AfterBoot";
+  }
+
+  private static void ReadPnp(Disk disk, uint node, long bootFileTime, long nowFileTime)
   {
    disk.PnpDeviceId = DeviceId(node);
    byte[] container = DeviceProperty(node, new DevPropKey("8c7ed206-3f8a-4827-b3ab-ae9e1faefc6c", 2), 13, 16);
@@ -245,10 +312,7 @@ namespace OneClickStorage
 
    byte[] arrival = DeviceProperty(node, new DevPropKey("83da6326-97a6-4088-9453-a1923f573b29", 102), 16, 8);
    if (arrival != null && arrival.Length == 8)
-   {
-    long fileTime = BitConverter.ToInt64(arrival, 0);
-    disk.WasPresentAtOsBoot = fileTime > 0 && fileTime <= bootCutoff.ToFileTimeUtc();
-   }
+    disk.ArrivalState = ClassifyArrival(BitConverter.ToInt64(arrival, 0), bootFileTime, nowFileTime);
 
    uint parent = node;
    for (int i = 0; i < 64; i++)
@@ -314,7 +378,8 @@ namespace OneClickStorage
   {
    Guid diskClass = new Guid("53f56307-b6bf-11d0-94f2-00a0c91efb8b");
    List<Disk> disks = new List<Disk>();
-   DateTime bootCutoff = DateTime.UtcNow.AddMilliseconds(-(double)GetTickCount64()).AddSeconds(45);
+   DateTime now = DateTime.UtcNow;
+   long bootFileTime = now.AddMilliseconds(-(double)GetTickCount64()).ToFileTimeUtc();
    IntPtr set = SetupDiGetClassDevsW(ref diskClass, null, IntPtr.Zero, 0x12);
    if (set == InvalidHandle) throw new Win32Exception();
    try
@@ -347,7 +412,7 @@ namespace OneClickStorage
       if (SetupDiGetDeviceInterfaceDetailW(set, ref iface, detail, needed, out needed, ref info))
       {
        Disk disk = ReadDisk(Marshal.PtrToStringUni(IntPtr.Add(detail, 4)));
-       ReadPnp(disk, info.DevInst, bootCutoff);
+       ReadPnp(disk, info.DevInst, bootFileTime, DateTime.UtcNow.ToFileTimeUtc());
        disks.Add(disk);
       }
       else
@@ -784,7 +849,8 @@ function Get-DiskInventory {
    PnpDeviceId = [string]$disk.PnpDeviceId
    ContainerId = [string]$disk.ContainerId
    UsbAncestor = [bool]$disk.UsbAncestor
-   WasPresentAtOsBoot = [bool]$disk.WasPresentAtOsBoot
+   ArrivalState = if ($disk.ArrivalState) { [string]$disk.ArrivalState } else { "Unknown" }
+   WasPresentAtOsBoot = ($disk.ArrivalState -eq "AtBoot")
    IsRemovable = [bool]$disk.IsRemovable
    IsReadOnly = [bool]$disk.IsReadOnly
    IsOnline = [bool]$disk.IsOnline
@@ -806,7 +872,7 @@ function Get-DiskInventory {
     if (-not $byNumber.ContainsKey($number)) {
      $byNumber[$number] = [PSCustomObject]@{
       Number = $number; FriendlyName = ""; Size = 0L; BusType = "Unknown"; PartitionStyle = "Unknown"
-      Path = ""; PnpDeviceId = ""; ContainerId = ""; UsbAncestor = $false; WasPresentAtOsBoot = $false
+      Path = ""; PnpDeviceId = ""; ContainerId = ""; UsbAncestor = $false; ArrivalState = "Unknown"; WasPresentAtOsBoot = $false
       IsRemovable = $false; IsReadOnly = $false; IsOnline = $true; IsBoot = $false; IsSystem = $false; DriveLetters = @()
      }
     }
@@ -1151,13 +1217,22 @@ function Get-ClassifiedDisks([bool]$isWinPE = $false, $inventory = $null) {
 function Get-BusyDriveLetters {
  $busy = @{}
  try {
-  foreach ($di in [System.IO.DriveInfo]::GetDrives()) {
-   if ($di.Name -match "^([A-Za-z]):") { $busy[$matches[1].ToUpper()] = $true }
+  if (Initialize-NativeStorage) {
+   $driveMask = [OneClickStorage.Native]::GetLogicalDrives()
+   for ($index = 0; $index -lt 26; $index++) {
+    if ($driveMask -band (1 -shl $index)) { $busy[[string][char](65 + $index)] = $true }
+   }
   }
  } catch {}
+ for ($index = 0; $index -lt 26; $index++) {
+  $letter = [string][char](65 + $index)
+  if (-not $busy.ContainsKey($letter) -and (Resolve-DosDeviceTarget ($letter + ":"))) { $busy[$letter] = $true }
+ }
  try {
-  foreach ($pd in @(Get-PSDrive -PSProvider FileSystem -ErrorAction SilentlyContinue)) {
-   if ($pd.Name -match "^[A-Za-z]$") { $busy[$pd.Name.ToUpper()] = $true }
+  if (Initialize-NativeStorage) {
+   foreach ($mapping in [OneClickStorage.Native]::ReadNetworkDriveLetters()) {
+    if ($mapping -match "^([A-Za-z]):$") { $busy[$matches[1].ToUpperInvariant()] = $true }
+   }
   }
  } catch {}
  try {
@@ -1174,14 +1249,6 @@ function Get-BusyDriveLetters {
     foreach ($nk in @(Get-ChildItem $netPath -ErrorAction SilentlyContinue)) {
      if ($nk.PSChildName -match "^[A-Za-z]$") { $busy[$nk.PSChildName.ToUpper()] = $true }
     }
-   }
-  }
- } catch {}
- try {
-  if (Initialize-NativeStorage) {
-   $driveMask = [OneClickStorage.Native]::GetLogicalDrives()
-   for ($index = 0; $index -lt 26; $index++) {
-    if ($driveMask -band (1 -shl $index)) { $busy[[string][char](65 + $index)] = $true }
    }
   }
  } catch {}

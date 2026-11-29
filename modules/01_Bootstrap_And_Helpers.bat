@@ -1,5 +1,8 @@
 <# :
 @echo off
+setlocal EnableDelayedExpansion
+set "ONECLICK_CMD_LINE=!CMDCMDLINE!"
+setlocal DisableDelayedExpansion
 set "SELF_PATH=%~f0"
 set "SELF_ARG1=%~1"
 set "SELF_ARG2=%~2"
@@ -50,7 +53,6 @@ $script:GptMsrGuid = "{e3c9e316-0b5c-4db8-817d-f92df00215ae}"
 $script:MbrEfiFatTypes = @(1, 4, 6, 11, 12, 14, 17, 18, 20, 22, 23, 27, 28, 30, 39, 239)
 $script:NativeHelperType = $null
 $script:NativeInitAttempted = $false
-$script:StorageCmdletsCached = $null
 
 # Resolve actual Windows system OEM encoding (reads HKLM NLS OEMCP first so en-US regional format on KO Windows still decodes CP949)
 function Get-SystemOemEncoding {
@@ -106,6 +108,20 @@ function Initialize-NativeHelpers {
    [System.Runtime.InteropServices.CharSet]::Auto
   )
   $mbCon.SetImplementationFlags($mbCon.GetMethodImplementationFlags() -bor [System.Reflection.MethodImplAttributes]::PreserveSig)
+
+  $mbFirmware = $typBld.DefinePInvokeMethod(
+   "GetFirmwareType", "kernel32.dll", "Public,Static,PinvokeImpl",
+   [System.Reflection.CallingConventions]::Standard, [int], @([uint32].MakeByRefType()),
+   [System.Runtime.InteropServices.CallingConvention]::Winapi, [System.Runtime.InteropServices.CharSet]::Ansi
+  )
+  $mbFirmware.SetImplementationFlags($mbFirmware.GetMethodImplementationFlags() -bor [System.Reflection.MethodImplAttributes]::PreserveSig)
+
+  $mbTable = $typBld.DefinePInvokeMethod(
+   "GetSystemFirmwareTable", "kernel32.dll", "Public,Static,PinvokeImpl",
+   [System.Reflection.CallingConventions]::Standard, [uint32], @([uint32], [uint32], [IntPtr], [uint32]),
+   [System.Runtime.InteropServices.CallingConvention]::Winapi, [System.Runtime.InteropServices.CharSet]::Ansi
+  )
+  $mbTable.SetImplementationFlags($mbTable.GetMethodImplementationFlags() -bor [System.Reflection.MethodImplAttributes]::PreserveSig)
 
   $mbPriv = $typBld.DefinePInvokeMethod(
    "RtlAdjustPrivilege",
@@ -170,14 +186,7 @@ function Test-IsStandaloneConsoleWindow {
    if ($cnt -eq 1) { return $true }
    if ($cnt -ge 3) { return $false }
    if ($cnt -eq 2) {
-    $selfProc = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId=$PID" -ErrorAction SilentlyContinue
-    if ($selfProc -and $selfProc.ParentProcessId) {
-     $parProc = Get-CimInstance -ClassName Win32_Process -Filter ("ProcessId=" + $selfProc.ParentProcessId) -ErrorAction SilentlyContinue
-     if ($parProc -and ([string]$parProc.CommandLine -match '(?i)(?:^|\s)/c(?:\s|$|")')) {
-      return $true
-     }
-    }
-    return $false
+    return ([string]$env:ONECLICK_CMD_LINE -match '(?i)(?:^|\s)/c(?:\s|$|")')
    }
   } catch {}
  }
@@ -271,24 +280,6 @@ function Invoke-SafeRebootCore([string]$shutdownArgs) {
  }
 }
 
-function Test-StorageCmdletsAvailable {
- if ($null -ne $script:StorageCmdletsCached) { return [bool]$script:StorageCmdletsCached }
- try {
-  $cmdDisk = Get-Command Get-Disk -ErrorAction SilentlyContinue
-  $cmdPart = Get-Command Get-Partition -ErrorAction SilentlyContinue
-  if (-not $cmdDisk -or -not $cmdPart) {
-   $script:StorageCmdletsCached = $false
-   return $false
-  }
-  $null = Get-Disk -ErrorAction Stop
-  $script:StorageCmdletsCached = $true
-  return $true
- } catch {
-  $script:StorageCmdletsCached = $false
-  return $false
- }
-}
-
 # Resolve drive letter and physical disk number hosting SELF_PATH (critical when running from data partition of a multi-partition USB)
 function Get-SelfHostLocationInfo($inventory = $null) {
  $p = [string]$env:SELF_PATH
@@ -326,19 +317,31 @@ function Parse-BcdFirmwareLines([array]$lines) {
  $reDesc = "^(description|" + (U "\uC124\uBA85") + ")(?:\s+|\s*:\s*)(.+)$"
  $rePath = "^(path|" + (U "\uACBD\uB85C") + ")(?:\s+|\s*:\s*)(.+)$"
  $reDev  = "^(device|" + (U "\uC7A5\uCE58") + ")(?:\s+|\s*:\s*)(.+)$"
- $reBSeq = "^(?i)bootsequence(?:\s+|\s*:\s*)(\{[^\}]+\})"
+ $reBSeq = "^(?i)bootsequence(?:\s+|\s*:\s*)(\{[a-z0-9-]+\})$"
+ $inBootSequence = $false
 
  foreach ($line in $lines) {
   $trimmed = ([string]$line).Trim()
+  if ($inBootSequence -and $trimmed -match "^\{[a-z0-9-]+\}$") {
+   $currentEntry.BootSequenceIds += $trimmed
+   continue
+  }
+  $inBootSequence = $false
   if ($trimmed -match "^-{5,}$") {
    if ($currentEntry -and $currentEntry.Identifier) { $entries += $currentEntry }
-   $currentEntry = @{ Identifier = ""; Description = ""; Path = ""; Device = ""; BootSequence = "" }
+   $currentEntry = @{ Identifier = ""; Description = ""; Path = ""; Device = ""; BootSequence = ""; BootSequenceIds = @(); BootSequenceReadable = $true }
   } elseif ($currentEntry) {
    if ($trimmed -match $reId) { $currentEntry.Identifier = $matches[2].Trim() }
    elseif ($trimmed -match $reDesc) { $currentEntry.Description = $matches[2].Trim() }
    elseif ($trimmed -match $rePath) { $currentEntry.Path = $matches[2].Trim() }
    elseif ($trimmed -match $reDev) { $currentEntry.Device = $matches[2].Trim() }
-   elseif ($trimmed -match $reBSeq) { $currentEntry.BootSequence = $matches[1].Trim() }
+   elseif ($trimmed -match $reBSeq) {
+    $currentEntry.BootSequence = $matches[1]
+    $currentEntry.BootSequenceIds = @($matches[1])
+    $inBootSequence = $true
+   } elseif ($trimmed -match "^(?i)bootsequence(?:\s|:|$)") {
+    $currentEntry.BootSequenceReadable = $false
+   }
   }
  }
  if ($currentEntry -and $currentEntry.Identifier) { $entries += $currentEntry }

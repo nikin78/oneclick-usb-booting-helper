@@ -57,6 +57,12 @@ Assert-True ($sysDriveNt -match '^\\Device\\HarddiskVolume\d+$') "Resolve-DosDev
 $nativeStorageReady = Initialize-NativeStorage
 Assert-True $nativeStorageReady "Native storage interop compiles in C# 5 mode"
 if ($nativeStorageReady) {
+    $bootTime = [datetime]::UtcNow.AddMinutes(-5).ToFileTimeUtc()
+    $nowTime = $bootTime + 5 * [TimeSpan]::TicksPerMinute
+    Assert-Eq ([OneClickStorage.Native]::ClassifyArrival($bootTime + 10 * [TimeSpan]::TicksPerSecond, $bootTime, $nowTime)) "AtBoot" "PnP arrival during startup enumeration is AtBoot"
+    Assert-Eq ([OneClickStorage.Native]::ClassifyArrival($bootTime + [TimeSpan]::TicksPerMinute, $bootTime, $nowTime)) "AfterBoot" "PnP arrival after the startup window is AfterBoot"
+    Assert-Eq ([OneClickStorage.Native]::ClassifyArrival(0, $bootTime, $nowTime)) "Unknown" "Missing PnP arrival is Unknown"
+    Assert-Eq ([OneClickStorage.Native]::ClassifyArrival($nowTime + 1, $bootTime, $nowTime)) "Unknown" "Future PnP arrival is Unknown"
     $layoutBytes = New-Object byte[] 192
     [BitConverter]::GetBytes([int]1).CopyTo($layoutBytes, 0)
     [BitConverter]::GetBytes([int]1).CopyTo($layoutBytes, 4)
@@ -697,6 +703,83 @@ try {
         ${function:Invoke-NativeOem} = $origNativeOem
         ${function:New-FirmwareApplicationBcdObject} = $origNewFwObj
     }
+    & {
+        $bcdScenario = @{ Mode = "DisplayOrder"; Reads = 0; Calls = @(); Reboots = @(); CreateCount = 0; WinreFails = $false }
+        $targetId = "{77777777-7777-7777-7777-777777777777}"
+        $previousId = "{55555555-5555-5555-5555-555555555555}"
+        $secondId = "{44444444-4444-4444-4444-444444444444}"
+        function Invoke-NativeOem($fileName, $arguments) {
+            if ($fileName -ne "bcdedit.exe") { throw "Unexpected native invocation: $fileName" }
+            $bcdScenario.Calls += $arguments
+            $lines = @()
+            $exitCode = 0
+            if ($arguments -like "/enum *") {
+                if ($arguments -eq "/enum {fwbootmgr}") { $bcdScenario.Reads++ }
+                $lines = @("---------------------", "identifier {fwbootmgr}", "displayorder $targetId")
+                if ($bcdScenario.Mode -eq "NoBaseline" -or
+                    ($bcdScenario.Mode -eq "Unreadable" -and $bcdScenario.Reads -gt 1) -or
+                    ($bcdScenario.Mode -eq "Restore" -and $bcdScenario.Reads -eq 2) -or
+                    ($bcdScenario.Mode -eq "FirmwareEnum" -and $arguments -eq "/enum {fwbootmgr}")) {
+                    $exitCode = 1
+                }
+                if ($bcdScenario.Mode -eq "Restore" -and $bcdScenario.Reads -ne 2) {
+                    $lines += @("bootsequence $previousId", "             $secondId")
+                }
+                if ($bcdScenario.Mode -eq "FirmwareEnum" -and $bcdScenario.Reads -gt 1) {
+                    $lines += "bootsequence $targetId"
+                }
+            }
+            return @{ ExitCode = $exitCode; Lines = $lines }
+        }
+        function New-FirmwareApplicationBcdObject($entryLabel) {
+            if ($entryLabel -ne $script:FirmwareEntryLabel) { throw "Unexpected firmware entry label" }
+            $bcdScenario.CreateCount++
+            return @{ Success = $false; Error = "BcdStore.OpenStore failed" }
+        }
+        function Invoke-SafeRebootCore($arguments) {
+            $bcdScenario.Reboots += $arguments
+            return @{ Success = (-not ($bcdScenario.WinreFails -and $arguments -like "/r /o *")) }
+        }
+        function Invoke-WithEspMount {
+            throw "BcdStore failure must stop additional mount probes"
+        }
+
+        Assert-Eq (Set-VerifiedBootSequence $targetId).Success $false "GUID in displayorder cannot verify BootNext"
+        $bcdScenario.Mode = "NoBaseline"; $bcdScenario.Reads = 0; $bcdScenario.Calls = @()
+        Assert-Eq (Set-VerifiedBootSequence $targetId).Success $false "Unreadable fwbootmgr prevents a BootNext write"
+        Assert-True (-not ($bcdScenario.Calls -like "/set *")) "Failed baseline only runs read commands"
+        $bcdScenario.Mode = "Restore"; $bcdScenario.Reads = 0; $bcdScenario.Calls = @()
+        $restoredBoot = Set-VerifiedBootSequence $targetId
+        Assert-Eq $restoredBoot.Success $false "Read-back failure is not reported as success after rollback"
+        Assert-True ($bcdScenario.Calls -contains "/set {fwbootmgr} bootsequence $previousId $secondId") "Rollback restores the entire previous bootsequence"
+        Assert-True (-not $restoredBoot.UnsafeToReboot) "Verified rollback allows the fallback"
+
+        $realOpts = Parse-CliOptions @("--delay", "0", "--no-pause")
+        $directDecision = @{
+            TargetUsb = $infoSingleFat.PhysicalUsbList[0]
+            MatchedNvram = @([PSCustomObject]@{ Identifier = $targetId; Description = "UEFI USB"; MatchTier = 4; IsExact = $false })
+            CanBootMenu = $true
+        }
+        $bcdScenario.Mode = "FirmwareEnum"; $bcdScenario.Reads = 0; $bcdScenario.Calls = @()
+        Assert-Eq (Invoke-DirectBootSilentOrFallback $mockSysHpFull $directDecision $realOpts) 0 "BcdStore failure permits an existing UEFI entry verified through firmware enumeration"
+        Assert-Eq $bcdScenario.CreateCount 1 "BcdStore failure is attempted once"
+        Assert-Eq ($bcdScenario.Reboots -join "|") "/r /f /t 0" "Verified existing entry uses direct reboot"
+        Assert-True ($bcdScenario.Calls -contains "/enum firmware") "Direct fwbootmgr query failure uses firmware enumeration"
+
+        $directDecision.MatchedNvram = @()
+        $bcdScenario.Reboots = @(); $bcdScenario.WinreFails = $true
+        Assert-Eq (Invoke-DirectBootSilentOrFallback $mockSysHpFull $directDecision $realOpts) 0 "BcdStore and WinRE failures fall through to BIOS setup"
+        Assert-Eq ($bcdScenario.Reboots -join "|") "/r /o /f /t 0|/r /fw /f /t 0" "WinRE is attempted before BIOS setup"
+        $directDecision.CanBootMenu = $false
+        $bcdScenario.Reboots = @()
+        Assert-Eq (Invoke-DirectBootSilentOrFallback $mockSysHpFull $directDecision $realOpts) 0 "Unavailable WinRE falls back to BIOS setup"
+        Assert-Eq ($bcdScenario.Reboots -join "|") "/r /fw /f /t 0" "Unavailable WinRE skips the Advanced Boot command"
+
+        $directDecision.MatchedNvram = @($staleNtfsNvram[0])
+        $bcdScenario.Mode = "Unreadable"; $bcdScenario.Reads = 0; $bcdScenario.Reboots = @()
+        Assert-Eq (Invoke-DirectBootSilentOrFallback $mockSysHpFull $directDecision $realOpts) 1 "Unverifiable BootNext rollback fails safely"
+        Assert-Eq $bcdScenario.Reboots.Count 0 "Unverifiable BootNext rollback suppresses reboot"
+    }
 } finally {
     Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
@@ -705,6 +788,52 @@ try {
 # 4. Vendor BIOS Cross-Verification & CLI Option Parsing
 # ------------------------------------------------------------------------------
 Write-Host "`n=== 4. Vendor BIOS Parsers & CLI Options ===" -ForegroundColor Cyan
+& {
+    $strings = [Text.Encoding]::ASCII.GetBytes(("Dell Inc.", "OptiPlex 7010", "1.0") -join [char]0)
+    $records = [byte[]](@(1, 7, 0, 0, 1, 2, 3) + $strings + @(0, 0, 127, 4, 0, 0, 0, 0))
+    $rawSmbios = [byte[]](@(0, 3, 5, 0) + [BitConverter]::GetBytes([uint32]$records.Length) + $records)
+    $identity = ConvertFrom-RawSmbios $rawSmbios
+    Assert-Eq $identity.SystemManufacturer "Dell Inc." "RSMB decodes the Type 1 manufacturer"
+    Assert-Eq $identity.SystemProductName "OptiPlex 7010" "RSMB decodes the Type 1 product name"
+    Assert-Eq (ConvertFrom-RawSmbios $rawSmbios[0..12]).Count 0 "RSMB rejects a truncated table"
+
+    $fixture = @{ Bios = @{ SystemProductName = "System Product Name"; BIOSVersion = "1.2.3" }; SecureBoot = 0; DeviceGuardCalls = 0 }
+    function Get-SmbiosSystemInfo { return $identity }
+    Set-Item -LiteralPath Function:local:Get-ItemProperty -Value {
+        param($Path, $LiteralPath, $Name)
+        if ($Path -like "*\System\BIOS") { return $fixture.Bios }
+        if ($LiteralPath -like "*\CentralProcessor\0" -and $Name -eq "ProcessorNameString") {
+            return @{ ProcessorNameString = " Intel(R) Core(TM) i5-12500 " }
+        }
+        if ($Path -like "*\SecureBoot\State") { return @{ UEFISecureBootEnabled = $fixture.SecureBoot } }
+        throw "Unexpected registry path: $Path $LiteralPath"
+    }
+    Set-Item -LiteralPath Function:local:Get-CimInstance -Value {
+        param($ClassName)
+        if ($ClassName -eq "Win32_DeviceGuard") {
+            $fixture.DeviceGuardCalls++
+            return @{ AvailableSecurityProperties = @(2) }
+        }
+        throw "Unexpected CIM class: $ClassName"
+    }
+    function Get-BootModeDiagnostics { return @{ IsUefi = $true; Mode = "UEFI"; CanBootMenu = $true; Signals = @() } }
+    Set-Item -LiteralPath Function:local:Confirm-SecureBootUEFI -Value { return $false }
+
+    $systemInfo = Get-SystemInfo
+    Assert-Eq $systemInfo.Vendor "Dell" "Missing registry vendor is filled from RSMB"
+    Assert-Eq $systemInfo.ModelName "OptiPlex 7010" "RSMB replaces a placeholder registry model"
+    Assert-Eq $systemInfo.CpuName "Intel(R) Core(TM) i5-12500" "CPU name comes from the registry"
+    Assert-Eq $systemInfo.BiosVersion "1.2.3" "BIOS version comes from the registry"
+    $fixture.Bios.SystemProductName = "OptiPlex 7020"
+    Assert-Eq (Get-SystemInfo).ModelName "OptiPlex 7020" "A substantive registry model takes precedence"
+
+    $secureDiag = Get-BiosDiagnostics @{ Vendor = "Standard"; HintVendor = "Standard" } @() @()
+    Assert-Eq $secureDiag.SecureBootState "Off" "DeviceGuard capability 2 cannot override Secure Boot Off"
+    Assert-Eq $secureDiag.SecureBootConfidence "CrossConfirmed" "Secure Boot requires two agreeing sources for cross-confirmation"
+    Assert-Eq $fixture.DeviceGuardCalls 0 "DeviceGuard is not queried for Secure Boot"
+    $fixture.SecureBoot = $null
+    Assert-Eq (Get-BiosDiagnostics @{ Vendor = "Standard"; HintVendor = "Standard" } @() @()).SecureBootConfidence "SingleSource" "Missing registry Secure Boot value is not treated as Off"
+}
 $hpMock = @(
     [PSCustomObject]@{ Name = "USB Storage Boot"; CurrentValue = "*Unchecked,Checked"; Value = "" },
     [PSCustomObject]@{ Name = "Fast Boot"; CurrentValue = "Checked,*Unchecked"; Value = "" },
