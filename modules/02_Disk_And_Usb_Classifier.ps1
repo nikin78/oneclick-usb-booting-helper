@@ -37,6 +37,7 @@ namespace OneClickStorage
   public bool IsOnline = true;
   public bool NeedsFallback;
   public long Size;
+  public int LogicalSectorSize;
  }
 
  public sealed class Partition
@@ -358,7 +359,11 @@ namespace OneClickStorage
 
     byte[] geometry = Query(handle, DiskGetGeometryEx, null, 256, false, out error);
     bool noMedia = error == 21 || error == 1112;
-    if (geometry != null && geometry.Length >= 32) disk.Size = BitConverter.ToInt64(geometry, 24);
+    if (geometry != null && geometry.Length >= 32)
+    {
+     disk.LogicalSectorSize = BitConverter.ToInt32(geometry, 20);
+     disk.Size = BitConverter.ToInt64(geometry, 24);
+    }
     byte[] attributes = Query(handle, DiskGetAttributes, null, 16, false, out error);
     if (attributes != null && attributes.Length >= 16)
     {

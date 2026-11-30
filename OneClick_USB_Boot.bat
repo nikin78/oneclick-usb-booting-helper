@@ -45,7 +45,7 @@ function U([string]$str) {
 $ErrorActionPreference = "Continue"
 $script:ToolVersion = "1.0.2"
 $script:BuildDate = "2026-11-30"
-$script:BuildCommit = "b032c08"
+$script:BuildCommit = "521ebaf"
 $script:FirmwareEntryLabel = "OneClick USB Boot"
 $script:GptEfiGuid = "{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}"
 $script:GptRecoveryGuid = "{de94bba4-06d1-4d40-a16a-bfd50179d6ac}"
@@ -410,6 +410,7 @@ namespace OneClickStorage
   public bool IsOnline = true;
   public bool NeedsFallback;
   public long Size;
+  public int LogicalSectorSize;
  }
 
  public sealed class Partition
@@ -731,7 +732,11 @@ namespace OneClickStorage
 
     byte[] geometry = Query(handle, DiskGetGeometryEx, null, 256, false, out error);
     bool noMedia = error == 21 || error == 1112;
-    if (geometry != null && geometry.Length >= 32) disk.Size = BitConverter.ToInt64(geometry, 24);
+    if (geometry != null && geometry.Length >= 32)
+    {
+     disk.LogicalSectorSize = BitConverter.ToInt32(geometry, 20);
+     disk.Size = BitConverter.ToInt64(geometry, 24);
+    }
     byte[] attributes = Query(handle, DiskGetAttributes, null, 16, false, out error);
     if (attributes != null && attributes.Length >= 16)
     {
@@ -3016,6 +3021,7 @@ function Get-PhysicalUsbInfo([array]$usbDisks, [array]$internalDisks = @(), [boo
 
   $bestScore = -1
   $bestPartNum = 0
+  $bestPartGuid = ""
   $bestBootDev = ""
   $bestBootNtDev = ""
   $bestPartPatterns = @()
@@ -3188,6 +3194,7 @@ function Get-PhysicalUsbInfo([array]$usbDisks, [array]$internalDisks = @(), [boo
    if ($partScore -gt $bestScore) {
     $bestScore = $partScore
     $bestPartNum = $pNum
+    $bestPartGuid = if ($p.PSObject.Properties["Guid"]) { [string]$p.Guid } else { "" }
     $bestBootDev = $prefDev
     $bestBootNtDev = $ntVolDev
     $bestPartPatterns = $partDevPats
@@ -3260,6 +3267,7 @@ function Get-PhysicalUsbInfo([array]$usbDisks, [array]$internalDisks = @(), [boo
       $bestBootDev = ""
       $bestBootNtDev = ""
       $hpObj = $parts | Where-Object { [int]$_.PartitionNumber -eq [int]$hpNum } | Select-Object -First 1
+      $bestPartGuid = if ($hpObj -and $hpObj.PSObject.Properties["Guid"]) { [string]$hpObj.Guid } else { "" }
       $bestPartPatterns = if ($hpObj) { @(Get-PartitionDevicePatterns $hpObj) } else { @() }
       $bestEfiPath = $probeInfo.EfiRelPath
       $bestBootFs = if ($probeInfo.FileSystem) { $probeInfo.FileSystem } elseif ($isHiddenFat) { "FAT32" } else { "" }
@@ -3361,6 +3369,7 @@ function Get-PhysicalUsbInfo([array]$usbDisks, [array]$internalDisks = @(), [boo
    MultiBootReason = $multiBootReason
    SecureBootSignStatus = $secSignStatus
    BestBootPartNum = $bestPartNum
+   BestBootPartGuid = $bestPartGuid
    BestBootPartDisplay = $bestPartDisplay
    BestBootDevice = $bestBootDev
    BestBootNtDevice = $bestBootNtDev
@@ -3581,10 +3590,11 @@ function Set-VerifiedBootSequence([string]$targetGuid) {
  return [PSCustomObject]@{ Success = $false; UnsafeToReboot = $true; Error = ($detail + "; could not verify the previous bootsequence") }
 }
 
-# Create a genuine 0x101FFFFF Firmware Application object in the system BCD store via Windows BCD WMI Provider
-# (Avoids invalid 'bcdedit /create /application firmware' syntax AND avoids 'bcdedit /copy {bootmgr}' BCDOBJECT hijacking!)
+# Use the creatable generic firmware application type. 0x101FFFFF represents imported
+# firmware entries and BcdCreateObject rejects it with STATUS_NOT_SUPPORTED.
 function New-FirmwareApplicationBcdObject([string]$entryLabel) {
  Enable-FirmwarePrivileges
+ $firmwareApplicationType = [uint32]0x1010000A
  $newGuid = [guid]::NewGuid().ToString("B")
  $created = $false
  $cimError = ""
@@ -3593,7 +3603,7 @@ function New-FirmwareApplicationBcdObject([string]$entryLabel) {
   $cimCls = Get-CimClass -Namespace "root/wmi" -ClassName "BcdStore" -ErrorAction Stop
   $stRes = Invoke-CimMethod -CimClass $cimCls -MethodName "OpenStore" -Arguments @{ File = "" } -ErrorAction Stop
   if ($stRes -and $stRes.ReturnValue -and $stRes.Store) {
-   $crRes = Invoke-CimMethod -InputObject $stRes.Store -MethodName "CreateObject" -Arguments @{ Id = $newGuid; Type = [uint32]0x101FFFFF } -ErrorAction Stop
+   $crRes = Invoke-CimMethod -InputObject $stRes.Store -MethodName "CreateObject" -Arguments @{ Id = $newGuid; Type = $firmwareApplicationType } -ErrorAction Stop
    if ($crRes -and $crRes.ReturnValue) {
     $created = $true
    } else {
@@ -3625,7 +3635,7 @@ function New-FirmwareApplicationBcdObject([string]$entryLabel) {
     $mo = New-Object System.Management.ManagementObject($sc, [System.Management.ManagementPath]('BcdStore.FilePath="' + $fp.Replace('\', '\\') + '"'), $null)
     $inCr = $cls.GetMethodParameters("CreateObject")
     $inCr["Id"] = $newGuid
-    $inCr["Type"] = [uint32]0x101FFFFF
+    $inCr["Type"] = $firmwareApplicationType
     $outCr = $mo.psbase.InvokeMethod("CreateObject", $inCr, $null)
     if ($outCr -and [bool]$outCr["ReturnValue"]) {
      $created = $true
@@ -3641,17 +3651,23 @@ function New-FirmwareApplicationBcdObject([string]$entryLabel) {
    }
   }
   if (-not $created) {
-   return [PSCustomObject]@{ Success = $false; Guid = ""; Error = ("BcdStore unavailable (CIM: {0}; WMI: {1})" -f $cimError, $wmiError) }
+   return [PSCustomObject]@{ Success = $false; Guid = ""; UnsafeToReboot = $false; Error = ("BcdStore creation failed (CIM: {0}; WMI: {1})" -f $cimError, $wmiError) }
   }
  }
 
  $descRes = Invoke-NativeOem "bcdedit.exe" ('/set ' + $newGuid + ' description "' + $entryLabel + '"')
  if ($descRes.ExitCode -ne 0) {
-  $null = Invoke-NativeOem "bcdedit.exe" ("/delete " + $newGuid + " /f")
-  return [PSCustomObject]@{ Success = $false; Guid = ""; Error = ("bcdedit /set description: " + (($descRes.Lines -join " ").Trim())) }
+  $removed = Remove-DirectUsbBcdObject $newGuid
+  return [PSCustomObject]@{ Success = $false; Guid = ""; UnsafeToReboot = (-not $removed); Error = ("bcdedit /set description: " + (($descRes.Lines -join " ").Trim())) }
  }
 
- return [PSCustomObject]@{ Success = $true; Guid = $newGuid; Error = "" }
+ return [PSCustomObject]@{ Success = $true; Guid = $newGuid; UnsafeToReboot = $false; Error = "" }
+}
+
+function Remove-DirectUsbBcdObject([string]$entryGuid) {
+ $null = Invoke-NativeOem "bcdedit.exe" ("/delete " + $entryGuid + " /f")
+ $listed = Invoke-NativeOem "bcdedit.exe" "/enum all"
+ return ($listed.ExitCode -eq 0 -and ($listed.Lines -join "`n") -notmatch [regex]::Escape($entryGuid))
 }
 
 # Register a verified 1-time UEFI firmware boot entry (with /addlast orphan-GC protection + read-back verification)
@@ -3671,7 +3687,8 @@ function Invoke-DirectUsbEfiBootSetup($usbDiskItem, [bool]$allowNonFatFallback =
 
   $crObj = New-FirmwareApplicationBcdObject $entryLabel
   if (-not $crObj.Success -or -not $crObj.Guid) {
-   return [PSCustomObject]@{ Success = $false; Guid = ""; Device = $devTok; Path = $efiPath; StoreUnavailable = $true; UnsafeToReboot = $false; Error = ("BcdCreateFirmware: " + $crObj.Error) }
+   $unsafe = $crObj.PSObject.Properties["UnsafeToReboot"] -and $crObj.UnsafeToReboot
+   return [PSCustomObject]@{ Success = $false; Guid = ""; Device = $devTok; Path = $efiPath; StoreUnavailable = $true; UnsafeToReboot = $unsafe; Error = ("BcdCreateFirmware: " + $crObj.Error) }
   }
   $newGuid = $crObj.Guid
   Remove-StaleToolFirmwareEntries $newGuid
@@ -3704,7 +3721,12 @@ function Invoke-DirectUsbEfiBootSetup($usbDiskItem, [bool]$allowNonFatFallback =
    }
    $rbDev = ([string]$parsedNew[0].Device).Trim()
    $rbPth = ([string]$parsedNew[0].Path).Trim()
-   if ($rbDev -and ($rbDev -notmatch $unknownRe) -and $rbPth -eq $efiPath) {
+   $readbackMatches = ($tryDevices -contains $rbDev)
+   if (-not $readbackMatches -and $rbDev -match '^partition=([a-z]:)$') {
+    $ntDevice = Resolve-DosDeviceTarget $matches[1]
+    $readbackMatches = ($ntDevice -and $tryDevices -contains ("partition=" + $ntDevice))
+   }
+   if ($readbackMatches -and ($rbDev -notmatch $unknownRe) -and $rbPth -eq $efiPath) {
     $devVerified = $true
     break
    }
@@ -3712,19 +3734,22 @@ function Invoke-DirectUsbEfiBootSetup($usbDiskItem, [bool]$allowNonFatFallback =
   }
 
   if (-not $devVerified) {
-   $null = Invoke-NativeOem "bcdedit.exe" ("/delete " + $newGuid + " /f")
-   return [PSCustomObject]@{ Success = $false; Guid = ""; Device = $usedDev; Path = $efiPath; StoreUnavailable = $false; UnsafeToReboot = $false; Error = ("bcdedit device verify: " + $lastDevErr) }
+   $removed = Remove-DirectUsbBcdObject $newGuid
+   return [PSCustomObject]@{ Success = $false; Guid = ""; Device = $usedDev; Path = $efiPath; StoreUnavailable = $false; UnsafeToReboot = (-not $removed); Error = ("bcdedit device verify: " + $lastDevErr) }
   }
 
   # Add to bottom of {fwbootmgr} displayorder (/addlast) so AMI/HP/Dell orphan-GC never purges Boot#### before BootNext runs,
   # while keeping Windows Boot Manager #1 for all subsequent boots
-  $null = Invoke-NativeOem "bcdedit.exe" ("/set {fwbootmgr} displayorder " + $newGuid + " /addlast")
+  $orderRes = Invoke-NativeOem "bcdedit.exe" ("/set {fwbootmgr} displayorder " + $newGuid + " /addlast")
+  if ($orderRes.ExitCode -ne 0) {
+   $removed = Remove-DirectUsbBcdObject $newGuid
+   return [PSCustomObject]@{ Success = $false; Guid = ""; Device = $usedDev; Path = $efiPath; StoreUnavailable = $false; UnsafeToReboot = (-not $removed); Error = ("bcdedit displayorder: " + (($orderRes.Lines -join " ").Trim())) }
+  }
 
   $seqCheck = Set-VerifiedBootSequence $newGuid
   if (-not $seqCheck.Success) {
-   $null = Invoke-NativeOem "bcdedit.exe" ("/set {fwbootmgr} displayorder " + $newGuid + " /remove")
-   $null = Invoke-NativeOem "bcdedit.exe" ("/delete " + $newGuid + " /f")
-   return [PSCustomObject]@{ Success = $false; Guid = ""; Device = $usedDev; Path = $efiPath; StoreUnavailable = $false; UnsafeToReboot = [bool]$seqCheck.UnsafeToReboot; Error = ("bcdedit bootsequence: " + $seqCheck.Error) }
+   $removed = Remove-DirectUsbBcdObject $newGuid
+   return [PSCustomObject]@{ Success = $false; Guid = ""; Device = $usedDev; Path = $efiPath; StoreUnavailable = $false; UnsafeToReboot = ($seqCheck.UnsafeToReboot -or -not $removed); Error = ("bcdedit bootsequence: " + $seqCheck.Error) }
   }
 
   return [PSCustomObject]@{ Success = $true; Guid = $newGuid; Device = $usedDev; Path = $efiPath; Error = "" }
@@ -3777,6 +3802,239 @@ function Invoke-DirectUsbEfiBootSetup($usbDiskItem, [bool]$allowNonFatFallback =
  }
 
  return [PSCustomObject]@{ Success = $false; Guid = ""; Device = ""; Path = ""; UnsafeToReboot = $false; Error = $lastErr }
+}
+
+function Initialize-UefiBootVariables {
+ if ("OneClickUsbFirmware.Variables" -as [type]) { return }
+ $compiler = New-Object System.CodeDom.Compiler.CompilerParameters
+ $compiler.CompilerOptions = "/langversion:5"
+ Add-Type -Language CSharp -CompilerParameters $compiler -ErrorAction Stop -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+
+namespace OneClickUsbFirmware
+{
+ public static class Variables
+ {
+  private const string GlobalNamespace = "{8BE4DF61-93CA-11D2-AA0D-00E098032B8C}";
+
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+  private static extern uint GetFirmwareEnvironmentVariableExW(string name, string ns, [Out] byte[] data, uint size, out uint attributes);
+
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+  [return: MarshalAs(UnmanagedType.Bool)]
+  private static extern bool SetFirmwareEnvironmentVariableExW(string name, string ns, byte[] data, uint size, uint attributes);
+
+  public sealed class Value
+  {
+   public int Error;
+   public uint Attributes;
+   public byte[] Bytes;
+  }
+
+  public static Value Read(string name)
+  {
+   Value value = new Value();
+   byte[] data = new byte[256];
+   while (true)
+   {
+    uint size = GetFirmwareEnvironmentVariableExW(name, GlobalNamespace, data, (uint)data.Length, out value.Attributes);
+    value.Error = size == 0 ? Marshal.GetLastWin32Error() : 0;
+    if ((value.Error == 122 || value.Error == 234) && data.Length < 65536)
+    {
+     data = new byte[65536];
+     continue;
+    }
+    Array.Resize(ref data, (int)size);
+    value.Bytes = data;
+    return value;
+   }
+  }
+
+  public static int Write(string name, byte[] data, uint attributes)
+  {
+   return SetFirmwareEnvironmentVariableExW(name, GlobalNamespace, data, data == null ? 0 : (uint)data.Length, attributes)
+    ? 0 : Marshal.GetLastWin32Error();
+  }
+ }
+}
+"@
+}
+
+function Get-UefiBootVariable([string]$name) {
+ return [OneClickUsbFirmware.Variables]::Read($name)
+}
+
+function Set-UefiBootVariable([string]$name, [byte[]]$data) {
+ if ($name -cnotmatch '^Boot(?:Next|[0-9A-F]{4})$') { throw "Unexpected UEFI boot variable: $name" }
+ # Windows requires the standard boot variable attributes even for a zero-length delete.
+ return [OneClickUsbFirmware.Variables]::Write($name, $data, [uint32]7)
+}
+
+function New-GptEfiLoadOption([uint32]$partitionNumber, [uint64]$firstLba, [uint64]$lbaCount, [guid]$partitionGuid, [string]$efiPath) {
+ if (-not $partitionNumber -or -not $firstLba -or -not $lbaCount -or $partitionGuid -eq [guid]::Empty -or
+     $efiPath -notmatch '^\\EFI\\(?:[^\\/:*?"<>|\x00-\x1f]+\\)*[^\\/:*?"<>|\x00-\x1f]+\.efi$' -or
+     $efiPath -match '\\\.\.?(?:\\|$)') { throw "Invalid GPT EFI load option" }
+ $description = [Text.Encoding]::Unicode.GetBytes("OneClick USB Boot (BootNext)" + [char]0)
+ $file = [Text.Encoding]::Unicode.GetBytes($efiPath + [char]0)
+ $pathLength = 42 + 4 + $file.Length + 4
+ if ($pathLength -gt [uint16]::MaxValue) { throw "EFI device path is too long" }
+
+ $stream = [IO.MemoryStream]::new()
+ $writer = [IO.BinaryWriter]::new($stream)
+ try {
+  $writer.Write([uint32]1) # LOAD_OPTION_ACTIVE
+  $writer.Write([uint16]$pathLength)
+  $writer.Write($description)
+  $writer.Write([byte[]]@(4, 1, 42, 0)) # Media Hard Drive device path
+  $writer.Write($partitionNumber)
+  $writer.Write($firstLba)
+  $writer.Write($lbaCount)
+  $writer.Write($partitionGuid.ToByteArray())
+  $writer.Write([byte[]]@(2, 2)) # GPT partition table and GUID signature
+  $writer.Write([byte[]]@(4, 4)) # Media File Path device path
+  $writer.Write([uint16](4 + $file.Length))
+  $writer.Write($file)
+  $writer.Write([byte[]]@(127, 255, 4, 0)) # End Entire device path
+  return ,$stream.ToArray()
+ } finally {
+  $writer.Dispose()
+ }
+}
+
+function Test-UefiVariableBytes($value, [byte[]]$expected) {
+ return ($value.Error -eq 0 -and [System.Collections.StructuralComparisons]::StructuralEqualityComparer.Equals($value.Bytes, $expected))
+}
+
+function Undo-UefiBootNextRegistration([string]$slot, [byte[]]$nextBytes, [byte[]]$option, [bool]$slotWritten, [bool]$nextAttempted, $originalOrder) {
+ $next = Get-UefiBootVariable "BootNext"
+ if ($nextAttempted -and (Test-UefiVariableBytes $next $nextBytes)) {
+  $null = Set-UefiBootVariable "BootNext" $null
+  $next = Get-UefiBootVariable "BootNext"
+ }
+ if ($next.Error -ne 203) { return $false }
+
+ $current = Get-UefiBootVariable $slot
+ if ($current.Error -eq 203) { return $true }
+ $order = Get-UefiBootVariable "BootOrder"
+ if ($order.Attributes -ne $originalOrder.Attributes -or -not (Test-UefiVariableBytes $order $originalOrder.Bytes) -or
+     (-not $slotWritten -and -not (Test-UefiVariableBytes $current $option))) { return $false }
+
+ $null = Set-UefiBootVariable $slot $null
+ return ((Get-UefiBootVariable $slot).Error -eq 203)
+}
+
+function Register-UefiBootNext([byte[]]$option) {
+ $result = [PSCustomObject]@{ Success = $false; UnsafeToReboot = $false; Slot = ""; Error = "" }
+ $order = Get-UefiBootVariable "BootOrder"
+ $next = Get-UefiBootVariable "BootNext"
+ $current = Get-UefiBootVariable "BootCurrent"
+ if ($order.Error -ne 0 -or $order.Bytes.Length -lt 2 -or $order.Bytes.Length % 2 -ne 0 -or
+     ($current.Error -ne 203 -and ($current.Error -ne 0 -or $current.Bytes.Length -ne 2)) -or $next.Error -ne 203) {
+  $result.Error = "Safe UEFI BootNext baseline unavailable (BootOrder=$($order.Error), BootCurrent=$($current.Error), BootNext=$($next.Error))"
+  return $result
+ }
+
+ $reserved = [System.Collections.Generic.HashSet[int]]::new()
+ for ($i = 0; $i -lt $order.Bytes.Length; $i += 2) {
+  $null = $reserved.Add([BitConverter]::ToUInt16($order.Bytes, $i))
+ }
+ if ($current.Error -eq 0) { $null = $reserved.Add([BitConverter]::ToUInt16($current.Bytes, 0)) }
+ $slot = ""
+ for ($number = 0; $number -le [uint16]::MaxValue; $number++) {
+  if ($reserved.Contains($number)) { continue }
+  $name = "Boot{0:X4}" -f $number
+  $probe = Get-UefiBootVariable $name
+  if ($probe.Error -eq 203) { $slot = $name; break }
+  if ($probe.Error -notin @(0, 122, 234)) {
+   $result.Error = "UEFI slot lookup failed for $name (Win32 $($probe.Error))"
+   return $result
+  }
+ }
+ if (-not $slot) { $result.Error = "No unused UEFI Boot#### slot"; return $result }
+
+ $nextBytes = [BitConverter]::GetBytes([uint16]$number)
+ $bootOrderNow = Get-UefiBootVariable "BootOrder"
+ if ($bootOrderNow.Attributes -ne $order.Attributes -or -not (Test-UefiVariableBytes $bootOrderNow $order.Bytes) -or
+     (Get-UefiBootVariable "BootNext").Error -ne 203 -or (Get-UefiBootVariable $slot).Error -ne 203) {
+  $result.Error = "UEFI boot variables changed before registration"
+  return $result
+ }
+
+ $slotWritten = $false
+ $nextAttempted = $false
+ try {
+  $writeError = Set-UefiBootVariable $slot $option
+  if ($writeError -ne 0) { throw "UEFI $slot write failed (Win32 $writeError)" }
+  $slotWritten = $true
+  $saved = Get-UefiBootVariable $slot
+  if ($saved.Attributes -ne 7 -or -not (Test-UefiVariableBytes $saved $option)) { throw "UEFI $slot read-back failed" }
+  if ((Get-UefiBootVariable "BootNext").Error -ne 203) { throw "UEFI BootNext changed during registration" }
+
+  $nextAttempted = $true
+  $writeError = Set-UefiBootVariable "BootNext" $nextBytes
+  if ($writeError -ne 0) { throw "UEFI BootNext write failed (Win32 $writeError)" }
+  $savedNext = Get-UefiBootVariable "BootNext"
+  $savedOrder = Get-UefiBootVariable "BootOrder"
+  $saved = Get-UefiBootVariable $slot
+  if ($savedNext.Attributes -ne 7 -or -not (Test-UefiVariableBytes $savedNext $nextBytes) -or
+      $saved.Attributes -ne 7 -or -not (Test-UefiVariableBytes $saved $option) -or
+      $savedOrder.Attributes -ne $order.Attributes -or -not (Test-UefiVariableBytes $savedOrder $order.Bytes)) {
+   throw "UEFI BootNext or boot option read-back failed"
+  }
+  $result.Success = $true
+  $result.Slot = $slot
+ } catch {
+  $result.Error = $_.Exception.Message
+  $restored = $false
+  try { $restored = Undo-UefiBootNextRegistration $slot $nextBytes $option $slotWritten $nextAttempted $order } catch {}
+  $result.UnsafeToReboot = -not $restored
+  if (-not $restored) { $result.Error += "; UEFI rollback could not be verified" }
+ }
+ return $result
+}
+
+function Invoke-UefiVariableUsbBootSetup($usb) {
+ if (-not $usb.PSObject.Properties["BestBootPartGuid"] -or -not $usb.BestBootPartGuid -or
+     -not $usb.BestEfiRelPath -or $usb.BestBootFs -notmatch '^(?:FAT|FAT12|FAT16|FAT32)$') { return }
+
+ $mutex = $null
+ $ownsMutex = $false
+ $privAdjusted = $false
+ $privWasEnabled = $false
+ try {
+  $disk = Get-NativeDiskByNumber $usb.DiskNumber
+  $layout = Get-NativeDiskLayout $usb.DiskNumber
+  if (-not $disk -or -not $disk.IsOnline -or -not $layout -or $layout.PartitionStyle -ne "GPT") { return }
+  $part = $layout.Partitions | Where-Object { $_.PartitionNumber -eq $usb.BestBootPartNum -and $_.Guid -eq $usb.BestBootPartGuid } | Select-Object -First 1
+  $sectorSize = $disk.LogicalSectorSize
+  if (-not $part -or $sectorSize -le 0 -or $part.Offset -le 0 -or $part.Size -le 0 -or
+      ($part.Offset % $sectorSize) -ne 0 -or ($part.Size % $sectorSize) -ne 0) { return }
+
+  $firstLba = [uint64]([decimal]$part.Offset / $sectorSize)
+  $lbaCount = [uint64]([decimal]$part.Size / $sectorSize)
+  $option = New-GptEfiLoadOption $part.PartitionNumber $firstLba $lbaCount ([guid]$part.Guid) $usb.BestEfiRelPath
+  Initialize-UefiBootVariables
+  Initialize-NativeHelpers
+  if (-not $script:NativeHelperType) { throw "Cannot initialize UEFI privilege helper" }
+  $mutex = [Threading.Mutex]::new($false, "Global\OneClickUsbBootVariables")
+  try { $ownsMutex = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $ownsMutex = $true }
+  if (-not $ownsMutex) { throw "Another UEFI BootNext registration is in progress" }
+
+  $status = $script:NativeHelperType::RtlAdjustPrivilege([uint32]22, $true, $false, [ref]$privWasEnabled)
+  if ($status -ne 0) { throw ("Cannot enable SeSystemEnvironmentPrivilege (NTSTATUS 0x{0:X8})" -f $status) }
+  $privAdjusted = $true
+  return (Register-UefiBootNext $option)
+ } catch {
+  return [PSCustomObject]@{ Success = $false; UnsafeToReboot = $false; Slot = ""; Error = $_.Exception.Message }
+ } finally {
+  if ($privAdjusted -and -not $privWasEnabled) {
+   $unused = $false
+   $null = $script:NativeHelperType::RtlAdjustPrivilege([uint32]22, $false, $false, [ref]$unused)
+  }
+  if ($ownsMutex) { $mutex.ReleaseMutex() }
+  if ($mutex) { $mutex.Dispose() }
+ }
 }
 
 # Pure 4-Rule Decision Engine (100% unit-testable without side effects)
@@ -4300,13 +4558,23 @@ function Invoke-DirectBootSilentOrFallback($sysInfo, $decision, $opts) {
   }
  }
 
- # 3) Existing verified UEFI candidates can still be scheduled with bcdedit when BcdStore fails.
+ # 3) Reuse verified firmware entries with BCDEdit alone if creation failed.
  foreach ($candidate in $otherMatches) {
   if ($registeredOk -or $unsafeToReboot) { break }
   $seqCheck2 = Set-VerifiedBootSequence $candidate.Identifier
   $registeredOk = $seqCheck2.Success
   $unsafeToReboot = [bool]$seqCheck2.UnsafeToReboot
   if (-not $lastBcdErr -or $unsafeToReboot) { $lastBcdErr = $seqCheck2.Error }
+ }
+
+ # 4) Only a USB with a verified GPT/FAT EFI target can use raw firmware variables.
+ if (-not $registeredOk -and -not $unsafeToReboot -and $targetUsb.CanDirectEfiBoot) {
+  $uefiResult = Invoke-UefiVariableUsbBootSetup $targetUsb
+  if ($uefiResult) {
+   $registeredOk = $uefiResult.Success
+   $unsafeToReboot = $uefiResult.UnsafeToReboot
+   if ($uefiResult.Error) { $lastBcdErr = ($lastBcdErr + "; " + $uefiResult.Error).TrimStart(';', ' ') }
+  }
  }
 
  if (-not $registeredOk) {

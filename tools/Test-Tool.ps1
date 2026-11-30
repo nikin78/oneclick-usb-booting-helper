@@ -704,7 +704,53 @@ try {
         ${function:New-FirmwareApplicationBcdObject} = $origNewFwObj
     }
     & {
-        $bcdScenario = @{ Mode = "DisplayOrder"; Reads = 0; Calls = @(); Reboots = @(); CreateCount = 0; WinreFails = $false }
+        $provider = @{ ReturnValue = $true; Type = $null; Id = ""; SetCalls = 0 }
+        function Enable-FirmwarePrivileges {}
+        function Get-TestBcdStoreClass {
+            [CmdletBinding()]
+            [OutputType([string])]
+            param([string]$Namespace, [string]$ClassName)
+            if ($Namespace -ne "root/wmi" -or $ClassName -ne "BcdStore") { throw "Unexpected provider class" }
+            return "BcdStore"
+        }
+        function Invoke-TestBcdStoreMethod {
+            [CmdletBinding()]
+            [OutputType([hashtable])]
+            param($CimClass, $InputObject, [string]$MethodName, [hashtable]$Arguments)
+            if ($CimClass -eq "BcdStore" -and $MethodName -eq "OpenStore" -and $Arguments.File -eq "") {
+                return @{ ReturnValue = $true; Store = "system store" }
+            }
+            if ($InputObject -ne "system store" -or $MethodName -ne "CreateObject") { throw "Unexpected provider method" }
+            $provider.Type = $Arguments.Type
+            $provider.Id = $Arguments.Id
+            return @{ ReturnValue = $provider.ReturnValue }
+        }
+        function New-TestWmiObject([string]$TypeName) {
+            if ($TypeName -eq "System.Management.ConnectionOptions") { throw "Simulated unavailable legacy WMI" }
+            throw "Unexpected object: $TypeName"
+        }
+        function Invoke-NativeOem([string]$fileName, [string]$arguments) {
+            if ($fileName -ne "bcdedit.exe" -or $arguments -ne ('/set ' + $provider.Id + ' description "Test label"')) {
+                throw "Unexpected native command: $fileName $arguments"
+            }
+            $provider.SetCalls++
+            return @{ ExitCode = 0; Lines = @() }
+        }
+        Set-Alias -Name Get-CimClass -Value Get-TestBcdStoreClass -Scope Local
+        Set-Alias -Name Invoke-CimMethod -Value Invoke-TestBcdStoreMethod -Scope Local
+        Set-Alias -Name New-Object -Value New-TestWmiObject -Scope Local
+
+        $created = New-FirmwareApplicationBcdObject "Test label"
+        Assert-Eq $created.Success $true "BcdStore creates the supported generic firmware application"
+        Assert-True ($provider.Type -is [uint32] -and $provider.Type -eq 0x1010000A) "BcdStore uses uint32 0x1010000A for CreateObject"
+        Assert-Eq ([guid]::ParseExact($provider.Id, "B").ToString("B")) $created.Guid "BcdStore supplies a braced GUID and returns it"
+        $provider.ReturnValue = $false
+        $refused = New-FirmwareApplicationBcdObject "Test label"
+        Assert-True (-not $refused.Success -and $refused.Error -match "CIM: CreateObject returned false; WMI:") "An opened store can refuse CreateObject and report both provider attempts"
+        Assert-Eq $provider.SetCalls 1 "Provider refusal never edits a BCD object"
+    }
+    & {
+        $bcdScenario = @{ Mode = "DisplayOrder"; Reads = 0; Calls = @(); Reboots = @(); CreateCount = 0; WinreFails = $false; RawCalls = 0; RawResult = $null }
         $targetId = "{77777777-7777-7777-7777-777777777777}"
         $previousId = "{55555555-5555-5555-5555-555555555555}"
         $secondId = "{44444444-4444-4444-4444-444444444444}"
@@ -734,7 +780,12 @@ try {
         function New-FirmwareApplicationBcdObject($entryLabel) {
             if ($entryLabel -ne $script:FirmwareEntryLabel) { throw "Unexpected firmware entry label" }
             $bcdScenario.CreateCount++
-            return @{ Success = $false; Error = "BcdStore.OpenStore failed" }
+            return @{ Success = $false; Error = "BcdStore creation failed (CIM: CreateObject returned false; WMI: CreateObject returned false)" }
+        }
+        function Invoke-UefiVariableUsbBootSetup($usb) {
+            if ($usb -ne $infoSingleFat.PhysicalUsbList[0]) { throw "Unexpected raw UEFI target" }
+            $bcdScenario.RawCalls++
+            return $bcdScenario.RawResult
         }
         function Invoke-SafeRebootCore($arguments) {
             $bcdScenario.Reboots += $arguments
@@ -763,6 +814,7 @@ try {
         $bcdScenario.Mode = "FirmwareEnum"; $bcdScenario.Reads = 0; $bcdScenario.Calls = @()
         Assert-Eq (Invoke-DirectBootSilentOrFallback $mockSysHpFull $directDecision $realOpts) 0 "An exact UEFI entry can be verified through firmware enumeration"
         Assert-Eq $bcdScenario.CreateCount 0 "Verified existing entry does not need BcdStore"
+        Assert-Eq $bcdScenario.RawCalls 0 "Verified existing entry does not try raw firmware variables"
         Assert-Eq ($bcdScenario.Reboots -join "|") "/r /f /t 0" "Verified existing entry uses direct reboot"
         Assert-True ($bcdScenario.Calls -contains "/enum firmware") "Direct fwbootmgr query failure uses firmware enumeration"
 
@@ -777,6 +829,18 @@ try {
         Assert-Eq $bcdScenario.Calls.Count 0 "Generic and sibling entries never reach BootNext scheduling"
 
         $directDecision.MatchedNvram = @()
+        $bcdScenario.RawCalls = 0; $bcdScenario.Reboots = @()
+        $bcdScenario.RawResult = @{ Success = $true; UnsafeToReboot = $false; Error = "" }
+        Assert-Eq (Invoke-DirectBootSilentOrFallback $mockSysHpFull $directDecision $realOpts) 0 "Raw BootNext can succeed after both BCD creation providers refuse"
+        Assert-Eq $bcdScenario.RawCalls 1 "Raw registration is attempted once after BCD refusal"
+        Assert-Eq ($bcdScenario.Reboots -join "|") "/r /f /t 0" "Verified raw registration takes the direct boot route"
+
+        $bcdScenario.Reboots = @()
+        $bcdScenario.RawResult = @{ Success = $false; UnsafeToReboot = $true; Error = "Rollback could not be verified" }
+        Assert-Eq (Invoke-DirectBootSilentOrFallback $mockSysHpFull $directDecision $realOpts) 1 "Unverified raw rollback aborts automatic reboot"
+        Assert-Eq $bcdScenario.Reboots.Count 0 "Raw rollback failure suppresses both direct and fallback reboot"
+        $bcdScenario.RawResult = $null
+
         $bcdScenario.Reboots = @(); $bcdScenario.WinreFails = $true
         Assert-Eq (Invoke-DirectBootSilentOrFallback $mockSysHpFull $directDecision $realOpts) 0 "BcdStore and WinRE failures fall through to BIOS setup"
         Assert-Eq ($bcdScenario.Reboots -join "|") "/r /o /f /t 0|/r /fw /f /t 0" "WinRE is attempted before BIOS setup"
@@ -789,6 +853,80 @@ try {
         $bcdScenario.Mode = "Unreadable"; $bcdScenario.Reads = 0; $bcdScenario.Reboots = @()
         Assert-Eq (Invoke-DirectBootSilentOrFallback $mockSysHpFull $directDecision $realOpts) 1 "Unverifiable BootNext rollback fails safely"
         Assert-Eq $bcdScenario.Reboots.Count 0 "Unverifiable BootNext rollback suppresses reboot"
+    }
+    & {
+        Initialize-UefiBootVariables
+        Assert-True ([bool]("OneClickUsbFirmware.Variables" -as [type])) "UEFI variable interop compiles in C# 5 mode"
+        $partGuid = [guid]"77770000-0000-0000-0000-000000000003"
+        $efiPath = "\EFI\BOOT\BOOTX64.EFI"
+        $option = New-GptEfiLoadOption 3 60061696 2015 $partGuid $efiPath
+        $hd = 6 + [Text.Encoding]::Unicode.GetByteCount("OneClick USB Boot (BootNext)" + [char]0)
+        $file = $hd + 42
+        $fileLength = [BitConverter]::ToUInt16($option, $file + 2)
+        Assert-Eq ([BitConverter]::ToUInt32($option, 0)) 1 "EFI load option marks the temporary boot entry active"
+        Assert-Eq ([BitConverter]::ToUInt16($option, 4)) ($option.Length - $hd) "EFI load option records the complete device path length"
+        Assert-Eq ([BitConverter]::ToString($option, $hd, 4)) "04-01-2A-00" "EFI HD node header"
+        Assert-Eq ([BitConverter]::ToUInt32($option, $hd + 4)) 3 "EFI HD node partition number"
+        Assert-Eq ([BitConverter]::ToUInt64($option, $hd + 8)) 60061696 "EFI HD node first LBA"
+        Assert-Eq ([BitConverter]::ToUInt64($option, $hd + 16)) 2015 "EFI HD node size in sectors"
+        Assert-Eq ([BitConverter]::ToString($option, $hd + 24, 16)) ([BitConverter]::ToString($partGuid.ToByteArray())) "EFI HD node GPT GUID byte order"
+        Assert-Eq ([BitConverter]::ToString($option, $hd + 40, 4)) "02-02-04-04" "EFI GPT format and File Path node type"
+        Assert-Eq ([Text.Encoding]::Unicode.GetString($option, $file + 4, $fileLength - 4)) ($efiPath + [char]0) "EFI file path is null-terminated UTF-16LE"
+        Assert-Eq ([BitConverter]::ToString($option, $file + $fileLength, 4)) "7F-FF-04-00" "EFI device path terminates with End Entire"
+        $invalidPathRejected = $false
+        try { $null = New-GptEfiLoadOption 3 16 32 $partGuid "\EFI\..\BOOTX64.EFI" } catch { $invalidPathRejected = $true }
+        Assert-True $invalidPathRejected "Raw registration rejects a path traversing outside EFI"
+
+        $uefi = @{
+            Variables = @{
+                BootOrder = [byte[]]@(0, 0, 4, 0)
+                BootCurrent = [byte[]]@(1, 0)
+                Boot0002 = [byte[]]@(99)
+            }
+            Writes = @()
+            Fault = ""
+        }
+        function Get-UefiBootVariable([string]$name) {
+            if (-not $uefi.Variables.ContainsKey($name)) { return @{ Error = 203; Bytes = [byte[]]@(); Attributes = 0 } }
+            $attributes = if ($uefi.Fault -eq "Readback" -and $name -eq "BootNext") { 6 } else { 7 }
+            return @{ Error = 0; Bytes = $uefi.Variables[$name]; Attributes = $attributes }
+        }
+        function Set-UefiBootVariable([string]$name, [byte[]]$data) {
+            if ($name -notin @("Boot0003", "BootNext")) { throw "Unexpected attempt to write $name" }
+            if ($null -eq $data) {
+                $uefi.Writes += "Delete $name"
+                if ($uefi.Fault -eq "DeleteFail" -and $name -eq "Boot0003") { return 5 }
+                $uefi.Variables.Remove($name)
+            } else {
+                $uefi.Writes += "Write $name"
+                if ($uefi.Fault -eq "DeleteFail" -and $name -eq "BootNext") { return 5 }
+                $uefi.Variables[$name] = $data
+            }
+            return 0
+        }
+
+        $registered = Register-UefiBootNext $option
+        Assert-True ($registered.Success -and $registered.Slot -eq "Boot0003") "Raw registration skips BootOrder, BootCurrent and existing orphan slots"
+        Assert-Eq ($uefi.Writes -join "|") "Write Boot0003|Write BootNext" "Raw success writes one unused Boot option and BootNext"
+        Assert-Eq ([BitConverter]::ToString($uefi.Variables.BootNext)) "03-00" "BootNext contains the selected slot as a little-endian UINT16"
+        Assert-Eq ([BitConverter]::ToString($uefi.Variables.BootOrder)) "00-00-04-00" "Raw success preserves BootOrder"
+        Assert-Eq ([BitConverter]::ToString($uefi.Variables.Boot0002)) "63" "Raw success preserves existing orphan Boot entries"
+
+        $uefi.Writes = @()
+        Assert-True (-not (Register-UefiBootNext $option).Success) "Raw fallback leaves an existing BootNext reservation in place"
+        Assert-Eq $uefi.Writes.Count 0 "Pending BootNext prevents all variable writes"
+
+        $uefi.Variables.Remove("BootNext")
+        $uefi.Variables.Remove("Boot0003")
+        $uefi.Fault = "Readback"
+        $rolledBack = Register-UefiBootNext $option
+        Assert-True (-not $rolledBack.Success -and -not $rolledBack.UnsafeToReboot) "BootNext read-back mismatch verifies rollback before permitting WinRE"
+        Assert-Eq ($uefi.Writes -join "|") "Write Boot0003|Write BootNext|Delete BootNext|Delete Boot0003" "Raw rollback clears BootNext before removing the new option"
+        Assert-True (-not $uefi.Variables.ContainsKey("BootNext") -and -not $uefi.Variables.ContainsKey("Boot0003")) "Raw rollback removes both values"
+
+        $uefi.Fault = "DeleteFail"
+        $failedRollback = Register-UefiBootNext $option
+        Assert-True (-not $failedRollback.Success -and $failedRollback.UnsafeToReboot) "A raw option that could not be deleted marks automatic reboot unsafe"
     }
     Write-Host "=== Hospital PC and failure matrix ===" -ForegroundColor Cyan
     & {
