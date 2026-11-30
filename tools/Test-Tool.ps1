@@ -699,6 +699,25 @@ try {
         $regBad = Invoke-DirectUsbEfiBootSetup $infoSingleFat.PhysicalUsbList[0] $false
         Assert-Eq $regBad.Success $false "Invoke-DirectUsbEfiBootSetup rejects entry when BCD read-back returns device=unknown"
         Assert-True (($script:MockBcdCalls -join "`n") -match "/delete \{abcd1234-1234-1234-1234-1234567890ab\} /f") "Invoke-DirectUsbEfiBootSetup cleans up broken GUID on read-back failure"
+        & {
+            $mounted = @{ Probes = 0 }
+            function Invoke-WithEspMount($diskNum, $partNum, $existingLetter, $action) {
+                if ($diskNum -ne 23 -or $partNum -ne 1 -or $existingLetter) { throw "Unexpected partition probe" }
+                $mounted.Probes++
+                & $action $env:SystemDrive.Substring(0, 1)
+            }
+            function Find-BestEfiBinaryOnRoot($rootPath) {
+                throw "An NTFS mount must never reach the EFI loader probe: $rootPath"
+            }
+            $script:MockBcdCalls.Clear()
+            $item = @{ DiskNumber = 23; BestBootDevice = ""; BestBootPartNum = 1; BestEfiRelPath = "" }
+            # Use the real NTFS system volume only for the read-only filesystem check.
+            if (([IO.DriveInfo]::new($env:SystemDrive)).DriveFormat -eq "NTFS") {
+                Assert-Eq (Invoke-DirectUsbEfiBootSetup ([PSCustomObject]$item) $false).Success $false "FAT-only firmware rejects NTFS even when the partition needs a temporary mount"
+                Assert-Eq $mounted.Probes 1 "The FAT-only restriction is applied inside the mount callback"
+                Assert-Eq $script:MockBcdCalls.Count 0 "Rejecting a non-FAT mount makes no BCD changes"
+            }
+        }
     } finally {
         ${function:Invoke-NativeOem} = $origNativeOem
         ${function:New-FirmwareApplicationBcdObject} = $origNewFwObj
@@ -764,16 +783,19 @@ try {
                 $lines = @("---------------------", "identifier {fwbootmgr}", "displayorder $targetId")
                 if ($bcdScenario.Mode -eq "NoBaseline" -or
                     ($bcdScenario.Mode -eq "Unreadable" -and $bcdScenario.Reads -gt 1) -or
-                    ($bcdScenario.Mode -eq "Restore" -and $bcdScenario.Reads -eq 2) -or
                     ($bcdScenario.Mode -eq "FirmwareEnum" -and $arguments -eq "/enum {fwbootmgr}")) {
                     $exitCode = 1
                 }
-                if ($bcdScenario.Mode -eq "Restore" -and $bcdScenario.Reads -ne 2) {
+                if ($bcdScenario.Mode -eq "Pending") {
                     $lines += @("bootsequence $previousId", "             $secondId")
                 }
-                if ($bcdScenario.Mode -eq "FirmwareEnum" -and $bcdScenario.Reads -gt 1) {
+                if (($bcdScenario.Mode -eq "FirmwareEnum" -and $bcdScenario.Reads -gt 1) -or
+                    ($bcdScenario.Mode -in @("Restore", "ForeignSequence") -and $bcdScenario.Reads -eq 2)) {
                     $lines += "bootsequence $targetId"
+                    if ($bcdScenario.Mode -eq "ForeignSequence") { $lines += "             $secondId" }
                 }
+            } elseif ($bcdScenario.Mode -eq "Restore" -and $arguments -like "/set *") {
+                $exitCode = 1
             }
             return @{ ExitCode = $exitCode; Lines = $lines }
         }
@@ -799,11 +821,19 @@ try {
         $bcdScenario.Mode = "NoBaseline"; $bcdScenario.Reads = 0; $bcdScenario.Calls = @()
         Assert-Eq (Set-VerifiedBootSequence $targetId).Success $false "Unreadable fwbootmgr prevents a BootNext write"
         Assert-True (-not ($bcdScenario.Calls -like "/set *")) "Failed baseline only runs read commands"
+        $bcdScenario.Mode = "Pending"; $bcdScenario.Reads = 0; $bcdScenario.Calls = @()
+        $pendingBoot = Set-VerifiedBootSequence $targetId
+        Assert-True (-not $pendingBoot.Success -and $pendingBoot.UnsafeToReboot) "An existing firmware reservation blocks automatic reboot for a different target"
+        Remove-StaleToolFirmwareEntries
+        Assert-True (-not ($bcdScenario.Calls -notlike "/enum *")) "A pending firmware reservation prevents scheduling and stale-entry cleanup writes"
         $bcdScenario.Mode = "Restore"; $bcdScenario.Reads = 0; $bcdScenario.Calls = @()
         $restoredBoot = Set-VerifiedBootSequence $targetId
         Assert-Eq $restoredBoot.Success $false "Read-back failure is not reported as success after rollback"
-        Assert-True ($bcdScenario.Calls -contains "/set {fwbootmgr} bootsequence $previousId $secondId") "Rollback restores the entire previous bootsequence"
+        Assert-True ($bcdScenario.Calls -contains "/deletevalue {fwbootmgr} bootsequence") "Rollback clears the newly scheduled firmware boot"
         Assert-True (-not $restoredBoot.UnsafeToReboot) "Verified rollback allows the fallback"
+        $bcdScenario.Mode = "ForeignSequence"; $bcdScenario.Reads = 0; $bcdScenario.Calls = @()
+        Assert-True (Set-VerifiedBootSequence $targetId).UnsafeToReboot "A changed sequence containing another entry blocks reboot"
+        Assert-True (-not ($bcdScenario.Calls -like "/deletevalue *")) "Rollback never clears a sequence containing another entry"
 
         $realOpts = Parse-CliOptions @("--delay", "0", "--no-pause")
         $directDecision = @{
@@ -850,9 +880,10 @@ try {
         Assert-Eq ($bcdScenario.Reboots -join "|") "/r /fw /f /t 0" "Unavailable WinRE skips the Advanced Boot command"
 
         $directDecision.MatchedNvram = @($staleNtfsNvram[0])
-        $bcdScenario.Mode = "Unreadable"; $bcdScenario.Reads = 0; $bcdScenario.Reboots = @()
+        $bcdScenario.Mode = "Unreadable"; $bcdScenario.Reads = 0; $bcdScenario.Reboots = @(); $bcdScenario.Calls = @()
         Assert-Eq (Invoke-DirectBootSilentOrFallback $mockSysHpFull $directDecision $realOpts) 1 "Unverifiable BootNext rollback fails safely"
         Assert-Eq $bcdScenario.Reboots.Count 0 "Unverifiable BootNext rollback suppresses reboot"
+        Assert-True (-not ($bcdScenario.Calls -like "/deletevalue *")) "Unreadable BootNext prevents destructive rollback"
     }
     & {
         Initialize-UefiBootVariables
@@ -901,6 +932,7 @@ try {
                 $uefi.Writes += "Write $name"
                 if ($uefi.Fault -eq "DeleteFail" -and $name -eq "BootNext") { return 5 }
                 $uefi.Variables[$name] = $data
+                if ($uefi.Fault -eq "ReplacedSlot" -and $name -eq "BootNext") { $uefi.Variables.Boot0003 = [byte[]]@(55) }
             }
             return 0
         }
@@ -913,7 +945,8 @@ try {
         Assert-Eq ([BitConverter]::ToString($uefi.Variables.Boot0002)) "63" "Raw success preserves existing orphan Boot entries"
 
         $uefi.Writes = @()
-        Assert-True (-not (Register-UefiBootNext $option).Success) "Raw fallback leaves an existing BootNext reservation in place"
+        $pending = Register-UefiBootNext $option
+        Assert-True (-not $pending.Success -and $pending.UnsafeToReboot) "Raw fallback preserves a pending BootNext and prevents automatic reboot"
         Assert-Eq $uefi.Writes.Count 0 "Pending BootNext prevents all variable writes"
 
         $uefi.Variables.Remove("BootNext")
@@ -927,6 +960,13 @@ try {
         $uefi.Fault = "DeleteFail"
         $failedRollback = Register-UefiBootNext $option
         Assert-True (-not $failedRollback.Success -and $failedRollback.UnsafeToReboot) "A raw option that could not be deleted marks automatic reboot unsafe"
+
+        $uefi.Variables.Remove("Boot0003")
+        $uefi.Writes = @()
+        $uefi.Fault = "ReplacedSlot"
+        $replacedSlot = Register-UefiBootNext $option
+        Assert-True (-not $replacedSlot.Success -and $replacedSlot.UnsafeToReboot) "A concurrently replaced slot blocks reboot"
+        Assert-Eq ($uefi.Writes -join "|") "Write Boot0003|Write BootNext" "Rollback preserves a replaced slot and its BootNext"
     }
     Write-Host "=== Hospital PC and failure matrix ===" -ForegroundColor Cyan
     & {

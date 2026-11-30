@@ -43,9 +43,9 @@ function U([string]$str) {
 }
 
 $ErrorActionPreference = "Continue"
-$script:ToolVersion = "1.0.2"
+$script:ToolVersion = "1.1.0"
 $script:BuildDate = "2026-11-30"
-$script:BuildCommit = "521ebaf"
+$script:BuildCommit = "4840e0c"
 $script:FirmwareEntryLabel = "OneClick USB Boot"
 $script:GptEfiGuid = "{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}"
 $script:GptRecoveryGuid = "{de94bba4-06d1-4d40-a16a-bfd50179d6ac}"
@@ -3153,17 +3153,18 @@ function Get-PhysicalUsbInfo([array]$usbDisks, [array]$internalDisks = @(), [boo
     ($parts.Count -ge 2 -and [int64]$p.Size -ge 512KB -and [int64]$p.Size -le 16GB)
    )
    if ($isUnprobedHidden) {
-    [void]$candidateHiddenParts.Add($pNum)
+    if ($isStrictEspType) { $candidateHiddenParts.Insert(0, $pNum) } else { [void]$candidateHiddenParts.Add($pNum) }
    }
 
    $partHasConfirmedUefi = ([bool]$efiRelPath) -or ($isUnprobedHidden -and ($isStrictEspType -or $volLabel -match "(?i)^(VTOYEFI|UEFI_NTFS|EFI)$"))
-   $partIsFat = ($isTrueFatFs -or $isStrictEspType -or $isPartRufusShim -or ($volLabel -ieq "VTOYEFI"))
+   $partIsFat = $isTrueFatFs -or (-not $fs -and ($isStrictEspType -or $isPartRufusShim -or $volLabel -ieq "VTOYEFI"))
    $partSign = if ($probeRoot -and $efiRelPath) { Get-PartitionEfiSignStatus $probeRoot $efiRelPath $isPartRufusShim "NTFS" } else { "Unknown" }
 
    $partStates[$pNum] = [PSCustomObject]@{
     Size = [int64]$p.Size
     HasUefi = [bool]$partHasConfirmedUefi
     IsFat = [bool]$partIsFat
+    IsEsp = [bool]$isStrictEspType
     IsRufusShim = [bool]$isPartRufusShim
     HasPayload = [bool]$hasOsPayload
    }
@@ -3174,6 +3175,7 @@ function Get-PhysicalUsbInfo([array]$usbDisks, [array]$internalDisks = @(), [boo
     if ($isTrueFatFs) {
      $partScore = 105
      if ($isEfiGpt -or [int64]$p.Size -le 4GB -or $volLabel -match "(?i)^(UEFI_NTFS|VTOYEFI|EFI|BOOT|SYSTEM)$") { $partScore = 115 }
+     if ($isStrictEspType) { $partScore = 120 }
     } else {
      $partScore = if ($hasOsPayload) { 78 } else { 72 }
      if ($prefDev -and $partScore -gt $bestFallbackScore) {
@@ -3216,9 +3218,7 @@ function Get-PhysicalUsbInfo([array]$usbDisks, [array]$internalDisks = @(), [boo
    }
   }
 
-  $initialHasFatEfi = (@($partStates.Values | Where-Object { $_.HasUefi -and $_.IsFat }).Count -gt 0) -and [bool]$bestEfiPath
-
-  if ($probeHiddenCandidates -and (-not $hasMockParts) -and $candidateHiddenParts.Count -gt 0 -and (-not $initialHasFatEfi)) {
+  if ($probeHiddenCandidates -and (-not $hasMockParts) -and $candidateHiddenParts.Count -gt 0 -and $bestScore -lt 120) {
    foreach ($hpNum in @($candidateHiddenParts)) {
     $probeInfo = Invoke-WithEspMount $dNum ([int]$hpNum) "" {
      param($drv)
@@ -3254,7 +3254,7 @@ function Get-PhysicalUsbInfo([array]$usbDisks, [array]$internalDisks = @(), [boo
      if ($probeInfo.IsVentoy) { $diskIsVentoy = $true; $anyVentoy = $true }
      if ($probeInfo.IsRufusShim) { $diskIsUefiNtfs = $true; $anyUefiNtfs = $true }
      if ($probeInfo.HasLegacy) { $hasLegacyBoot = $true }
-     $isHiddenFat = ($probeInfo.FileSystem -match "^(?i)(FAT|FAT12|FAT16|FAT32)$") -or $probeInfo.IsRufusShim -or $probeInfo.IsVentoy
+     $isHiddenFat = $probeInfo.FileSystem -match "^(?i)(FAT|FAT12|FAT16|FAT32)$"
      if ($partStates.ContainsKey([int]$hpNum)) {
       $stObj = $partStates[[int]$hpNum]
       $stObj.HasUefi = [bool]$probeInfo.EfiRelPath
@@ -3262,7 +3262,10 @@ function Get-PhysicalUsbInfo([array]$usbDisks, [array]$internalDisks = @(), [boo
       $stObj.IsRufusShim = [bool]$probeInfo.IsRufusShim
       $stObj.HasPayload = ($stObj.HasPayload -or [bool]$probeInfo.HasPayload)
      }
-     if ($probeInfo.EfiRelPath -and ((-not $bestEfiPath) -or $isHiddenFat)) {
+     $hiddenScore = if ($isHiddenFat) { 105 } elseif ($probeInfo.HasPayload) { 78 } else { 72 }
+     if ($isHiddenFat -and $partStates.ContainsKey([int]$hpNum) -and $stObj.IsEsp) { $hiddenScore = 120 }
+     if ($probeInfo.EfiRelPath -and ((-not $bestEfiPath) -or $hiddenScore -gt $bestScore)) {
+      $bestScore = $hiddenScore
       $bestPartNum = [int]$hpNum
       $bestBootDev = ""
       $bestBootNtDev = ""
@@ -3534,6 +3537,8 @@ function Test-PreviousDirectBootBounceBack([array]$bcdEntries, $usbItem, [int]$n
 # Remove any leftover synthetic firmware entry created by this tool
 function Remove-StaleToolFirmwareEntries([string]$keepGuid = "") {
  try {
+  $manager = Get-FirmwareBootManager
+  if (-not $manager -or $manager.BootSequenceIds.Count -gt 0) { return }
   $curFw = Invoke-NativeOem "bcdedit.exe" "/enum firmware"
   if ($curFw.ExitCode -ne 0) { return }
   $parsedFw = @(Parse-BcdFirmwareLines $curFw.Lines)
@@ -3568,6 +3573,10 @@ function Set-VerifiedBootSequence([string]$targetGuid) {
   return [PSCustomObject]@{ Success = $false; UnsafeToReboot = $false; Error = "Cannot read fwbootmgr bootsequence before scheduling" }
  }
  $priorSequence = $before.BootSequenceIds -join " "
+ if ($priorSequence) {
+  if ($priorSequence -eq $targetGuid) { return [PSCustomObject]@{ Success = $true; UnsafeToReboot = $false; Error = "" } }
+  return [PSCustomObject]@{ Success = $false; UnsafeToReboot = $true; Error = "A different one-time firmware boot is already scheduled" }
+ }
  $setArgs = "/set {fwbootmgr} bootsequence "
  $seqRes = Invoke-NativeOem "bcdedit.exe" ($setArgs + $targetGuid)
  $after = Get-FirmwareBootManager
@@ -3579,9 +3588,8 @@ function Set-VerifiedBootSequence([string]$targetGuid) {
  if ($after -and ($after.BootSequenceIds -join " ") -eq $priorSequence) {
   return [PSCustomObject]@{ Success = $false; UnsafeToReboot = $false; Error = $detail }
  }
- if (-not $after -or $after.BootSequenceIds -contains $targetGuid) {
-  $restoreArgs = if ($priorSequence) { $setArgs + $priorSequence } else { "/deletevalue {fwbootmgr} bootsequence" }
-  $null = Invoke-NativeOem "bcdedit.exe" $restoreArgs
+ if ($after -and ($after.BootSequenceIds -join " ") -eq $targetGuid) {
+  $null = Invoke-NativeOem "bcdedit.exe" "/deletevalue {fwbootmgr} bootsequence"
   $restored = Get-FirmwareBootManager
   if ($restored -and ($restored.BootSequenceIds -join " ") -eq $priorSequence) {
    return [PSCustomObject]@{ Success = $false; UnsafeToReboot = $false; Error = $detail }
@@ -3756,15 +3764,16 @@ function Invoke-DirectUsbEfiBootSetup($usbDiskItem, [bool]$allowNonFatFallback =
  }
 
  $lastErr = U "USB \uB0B4\uC5D0\uC11C UEFI \uBD80\uD305 \uD30C\uC77C(.efi)\uC744 \uCC3E\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4."
- if ($targetDev -and $targetPath) {
+ $targetIsFat = $usbDiskItem.PSObject.Properties["BestBootFs"] -and $usbDiskItem.BestBootFs -match '^(?:FAT|FAT12|FAT16|FAT32)$'
+ if ($targetDev -and $targetPath -and ($allowNonFatFallback -or $targetIsFat)) {
   $primaryRes = (& $registerBcd $targetDev $targetNtDev $targetPath)
   if ($primaryRes.Success -or $primaryRes.StoreUnavailable -or $primaryRes.UnsafeToReboot) { return $primaryRes }
   if ($primaryRes.Error) { $lastErr = $primaryRes.Error }
  }
 
  $partsToProbe = New-Object System.Collections.ArrayList
- if ($targetDev -notmatch '^partition=[A-Za-z]:$') {
-  if ($usbDiskItem.PSObject.Properties["BestBootPartNum"] -and [int]$usbDiskItem.BestBootPartNum -gt 0) {
+ if ($targetDev -notmatch '^partition=[A-Za-z]:$' -or (-not $allowNonFatFallback -and -not $targetIsFat)) {
+  if ($targetDev -notmatch '^partition=[A-Za-z]:$' -and $usbDiskItem.PSObject.Properties["BestBootPartNum"] -and [int]$usbDiskItem.BestBootPartNum -gt 0) {
    [void]$partsToProbe.Add([int]$usbDiskItem.BestBootPartNum)
   }
   if ($usbDiskItem.PSObject.Properties["CandidatePartNums"] -and $usbDiskItem.CandidatePartNums) {
@@ -3782,6 +3791,10 @@ function Invoke-DirectUsbEfiBootSetup($usbDiskItem, [bool]$allowNonFatFallback =
  foreach ($pNum in $partsToProbe) {
   $mntRes = Invoke-WithEspMount $diskNum $pNum "" {
    param($drv)
+   if (-not $allowNonFatFallback) {
+    try { $mountedFs = ([IO.DriveInfo]::new($drv)).DriveFormat } catch { return $null }
+    if ($mountedFs -notmatch '^(?:FAT|FAT12|FAT16|FAT32)$') { return $null }
+   }
    $foundEfi = Find-BestEfiBinaryOnRoot "$($drv):\"
    if (-not $foundEfi) { return $null }
    $ntD = Resolve-DosDeviceTarget "$($drv):"
@@ -3906,19 +3919,21 @@ function Test-UefiVariableBytes($value, [byte[]]$expected) {
  return ($value.Error -eq 0 -and [System.Collections.StructuralComparisons]::StructuralEqualityComparer.Equals($value.Bytes, $expected))
 }
 
-function Undo-UefiBootNextRegistration([string]$slot, [byte[]]$nextBytes, [byte[]]$option, [bool]$slotWritten, [bool]$nextAttempted, $originalOrder) {
+function Undo-UefiBootNextRegistration([string]$slot, [byte[]]$nextBytes, [byte[]]$option, [bool]$nextAttempted, $originalOrder) {
+ $order = Get-UefiBootVariable "BootOrder"
+ $orderPreserved = $order.Attributes -eq $originalOrder.Attributes -and (Test-UefiVariableBytes $order $originalOrder.Bytes)
+ $current = Get-UefiBootVariable $slot
+ $ownsSlot = Test-UefiVariableBytes $current $option
  $next = Get-UefiBootVariable "BootNext"
- if ($nextAttempted -and (Test-UefiVariableBytes $next $nextBytes)) {
+ if ($nextAttempted -and $ownsSlot -and (Test-UefiVariableBytes $next $nextBytes)) {
   $null = Set-UefiBootVariable "BootNext" $null
   $next = Get-UefiBootVariable "BootNext"
  }
- if ($next.Error -ne 203) { return $false }
+ if ($next.Error -ne 203 -or -not $orderPreserved) { return $false }
 
  $current = Get-UefiBootVariable $slot
  if ($current.Error -eq 203) { return $true }
- $order = Get-UefiBootVariable "BootOrder"
- if ($order.Attributes -ne $originalOrder.Attributes -or -not (Test-UefiVariableBytes $order $originalOrder.Bytes) -or
-     (-not $slotWritten -and -not (Test-UefiVariableBytes $current $option))) { return $false }
+ if (-not (Test-UefiVariableBytes $current $option)) { return $false }
 
  $null = Set-UefiBootVariable $slot $null
  return ((Get-UefiBootVariable $slot).Error -eq 203)
@@ -3929,6 +3944,7 @@ function Register-UefiBootNext([byte[]]$option) {
  $order = Get-UefiBootVariable "BootOrder"
  $next = Get-UefiBootVariable "BootNext"
  $current = Get-UefiBootVariable "BootCurrent"
+ $result.UnsafeToReboot = $next.Error -eq 0
  if ($order.Error -ne 0 -or $order.Bytes.Length -lt 2 -or $order.Bytes.Length % 2 -ne 0 -or
      ($current.Error -ne 203 -and ($current.Error -ne 0 -or $current.Bytes.Length -ne 2)) -or $next.Error -ne 203) {
   $result.Error = "Safe UEFI BootNext baseline unavailable (BootOrder=$($order.Error), BootCurrent=$($current.Error), BootNext=$($next.Error))"
@@ -3955,18 +3971,18 @@ function Register-UefiBootNext([byte[]]$option) {
 
  $nextBytes = [BitConverter]::GetBytes([uint16]$number)
  $bootOrderNow = Get-UefiBootVariable "BootOrder"
+ $nextNow = Get-UefiBootVariable "BootNext"
  if ($bootOrderNow.Attributes -ne $order.Attributes -or -not (Test-UefiVariableBytes $bootOrderNow $order.Bytes) -or
-     (Get-UefiBootVariable "BootNext").Error -ne 203 -or (Get-UefiBootVariable $slot).Error -ne 203) {
+     $nextNow.Error -ne 203 -or (Get-UefiBootVariable $slot).Error -ne 203) {
+  $result.UnsafeToReboot = $nextNow.Error -eq 0
   $result.Error = "UEFI boot variables changed before registration"
   return $result
  }
 
- $slotWritten = $false
  $nextAttempted = $false
  try {
   $writeError = Set-UefiBootVariable $slot $option
   if ($writeError -ne 0) { throw "UEFI $slot write failed (Win32 $writeError)" }
-  $slotWritten = $true
   $saved = Get-UefiBootVariable $slot
   if ($saved.Attributes -ne 7 -or -not (Test-UefiVariableBytes $saved $option)) { throw "UEFI $slot read-back failed" }
   if ((Get-UefiBootVariable "BootNext").Error -ne 203) { throw "UEFI BootNext changed during registration" }
@@ -3987,7 +4003,7 @@ function Register-UefiBootNext([byte[]]$option) {
  } catch {
   $result.Error = $_.Exception.Message
   $restored = $false
-  try { $restored = Undo-UefiBootNextRegistration $slot $nextBytes $option $slotWritten $nextAttempted $order } catch {}
+  try { $restored = Undo-UefiBootNextRegistration $slot $nextBytes $option $nextAttempted $order } catch {}
   $result.UnsafeToReboot = -not $restored
   if (-not $restored) { $result.Error += "; UEFI rollback could not be verified" }
  }
