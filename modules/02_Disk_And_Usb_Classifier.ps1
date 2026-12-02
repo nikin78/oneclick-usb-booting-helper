@@ -54,6 +54,7 @@ namespace OneClickStorage
  public sealed class Layout
  {
   public string PartitionStyle;
+  public uint DiskSignature;
   public Partition[] Partitions;
  }
 
@@ -488,7 +489,12 @@ namespace OneClickStorage
     }
     partitions.Add(part);
    }
-   return new Layout { PartitionStyle = style == 1 ? "GPT" : (style == 0 ? "MBR" : "RAW"), Partitions = partitions.ToArray() };
+   return new Layout
+   {
+    PartitionStyle = style == 1 ? "GPT" : (style == 0 ? "MBR" : "RAW"),
+    DiskSignature = style == 0 ? BitConverter.ToUInt32(data, 8) : 0,
+    Partitions = partitions.ToArray()
+   };
   }
 
   private static string[] VolumePaths(string volume)
@@ -1028,6 +1034,7 @@ function Get-DiskPartitionsNormalized([int]$diskNum, $inventory = $null) {
   [PSCustomObject]@{
    PartitionNumber = [int]$part.PartitionNumber
    Offset = $part.Offset
+   DiskSignature = if ($layout -and $layout.PartitionStyle -eq "MBR" -and $layout.PSObject.Properties["DiskSignature"]) { $layout.DiskSignature } else { $null }
    Size = [int64]$part.Size
    DriveLetter = $letter
    VolumePath = $volPath

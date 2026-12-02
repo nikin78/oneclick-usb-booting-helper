@@ -186,24 +186,25 @@ function Invoke-BootMenuRebootWithNotice($sysInfo, $decision, $opts) {
 }
 
 # Execute Rule 2 with Advanced Boot and BIOS Setup available as fallbacks.
+function Get-CliUsbProfileLabel($usb) {
+ if (-not $usb.BootMediaProfile) { return "-" }
+ if ($usb.BootMediaDetail) { return ($usb.BootMediaProfile + "/" + $usb.BootMediaDetail) }
+ return $usb.BootMediaProfile
+}
+
 function Invoke-DirectBootSilentOrFallback($sysInfo, $decision, $opts) {
  if ($opts.DryRun) {
   $targetUsb = $decision.TargetUsb
-  $matched = @($decision.MatchedNvram)
-  $preferredNative = Select-PreferredNativeNvramEntry $targetUsb $matched $sysInfo
-  $otherMatches = @($matched | Where-Object {
-   $_.IsExact -and (-not $preferredNative -or $_.Identifier -ne $preferredNative.Identifier) -and
-   (Select-PreferredNativeNvramEntry $targetUsb @($_) $sysInfo)
-  })
-  $method = if ($preferredNative) {
-   "NATIVE_NVRAM_BOOTSEQUENCE (" + $preferredNative.Identifier + " : " + $preferredNative.Description + ")"
-  } elseif ($targetUsb.CanDirectEfiBoot) {
-   if ($targetUsb.BestEfiRelPath) { "DIRECT_EFI_REGISTER (" + $targetUsb.BestBootPartDisplay + $targetUsb.BestEfiRelPath + ")" }
-   else { "DIRECT_EFI_PROBE (" + $targetUsb.BestBootPartDisplay + ")" }
-  } elseif ($otherMatches.Count -gt 0) {
-   "FALLBACK_NVRAM_BOOTSEQUENCE (" + $otherMatches[0].Identifier + ")"
-  } else { "UNKNOWN" }
-  Write-Host ("[DRY-RUN] Rule=2 Action=DIRECT_USB_BOOT | Target=Disk $($targetUsb.DiskNumber) ($($targetUsb.DisplayLabel)) | Method=$method | Command: shutdown.exe /r /f /t 0") -ForegroundColor Green
+  $plan = Get-DirectUsbBootPlan $sysInfo $targetUsb @($decision.MatchedNvram)
+  $method = if ($plan.PreferredNative) {
+   "NATIVE_NVRAM_BOOTSEQUENCE (" + $plan.PreferredNative.Identifier + " : " + $plan.PreferredNative.Description + ")"
+  } elseif ($targetUsb.BestEfiRelPath) {
+   "DIRECT_EFI_REGISTER (" + $targetUsb.BestBootPartDisplay + $targetUsb.BestEfiRelPath + ")"
+  } else {
+   "DIRECT_EFI_PROBE (" + $targetUsb.BestBootPartDisplay + ")"
+  }
+  $paths = (@($plan.Method) + @($plan.FallbackMethods) | Where-Object { $_ }) -join " -> "
+  Write-Host ("[DRY-RUN] Rule=2 Action=DIRECT_USB_BOOT | Target=Disk $($targetUsb.DiskNumber) ($($targetUsb.DisplayLabel)) | Profile=$(Get-CliUsbProfileLabel $targetUsb) | Path=$paths | Method=$method | Command: shutdown.exe /r /f /t 0") -ForegroundColor Green
   return 0
  }
 
@@ -267,10 +268,14 @@ function Show-CliStatus($snap) {
     "AfterBoot" { U "\uBD80\uD305 \uD6C4 \uC5F0\uACB0" }
     default { U "\uD655\uC778 \uBD88\uAC00" }
    }
-   Write-Host ("USB Disk " + $u.DiskNumber + "  : " + $u.DisplayLabel + " [" + $u.SizeGB + "] | Bootable=" + $u.IsBootable + " | UEFI=" + $u.IsUefiBootable + " | MultiBoot=" + $u.IsMultiBoot + " | Arrival=" + $arrivalLabel + " | Parts=" + $u.Partitions)
+   Write-Host ("USB Disk " + $u.DiskNumber + "  : " + $u.DisplayLabel + " [" + $u.SizeGB + "] | Bootable=" + $u.IsBootable + " | UEFI=" + $u.IsUefiBootable + " | Profile=" + (Get-CliUsbProfileLabel $u) + " | MultiBoot=" + $u.IsMultiBoot + " | Arrival=" + $arrivalLabel + " | Parts=" + $u.Partitions)
   }
  }
  Write-Host ("Decision    : Rule " + $dec.Rule + " -> " + $dec.Action + " (" + $dec.ReasonCode + ")") -ForegroundColor Green
+ if ($dec.DirectBootPath) {
+  $paths = (@($dec.DirectBootPath) + @($dec.DirectBootFallbacks)) -join " -> "
+  Write-Host ("Direct Path : " + $paths)
+ }
  if ($dec.Title) { Write-Host ("Message     : " + $dec.Title + $(if ($dec.Detail) { " / " + $dec.Detail } else { "" })) }
 }
 
@@ -322,6 +327,11 @@ function Start-OneClickUsbMain {
   }
 
   $dec = $snap.Decision
+  if ($opts.DryRun -and $dec.Rule -ne 2) {
+   foreach ($usb in $dec.BootDisks) {
+    Write-Host ("[DRY-RUN] Disk $($usb.DiskNumber) | Profile=$(Get-CliUsbProfileLabel $usb)")
+   }
+  }
   switch ($dec.Rule) {
    1 {
     Write-Host ((U "[\uACBD\uACE0]") + " " + $dec.Title) -ForegroundColor Red

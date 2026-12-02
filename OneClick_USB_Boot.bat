@@ -427,6 +427,7 @@ namespace OneClickStorage
  public sealed class Layout
  {
   public string PartitionStyle;
+  public uint DiskSignature;
   public Partition[] Partitions;
  }
 
@@ -861,7 +862,12 @@ namespace OneClickStorage
     }
     partitions.Add(part);
    }
-   return new Layout { PartitionStyle = style == 1 ? "GPT" : (style == 0 ? "MBR" : "RAW"), Partitions = partitions.ToArray() };
+   return new Layout
+   {
+    PartitionStyle = style == 1 ? "GPT" : (style == 0 ? "MBR" : "RAW"),
+    DiskSignature = style == 0 ? BitConverter.ToUInt32(data, 8) : 0,
+    Partitions = partitions.ToArray()
+   };
   }
 
   private static string[] VolumePaths(string volume)
@@ -1401,6 +1407,7 @@ function Get-DiskPartitionsNormalized([int]$diskNum, $inventory = $null) {
   [PSCustomObject]@{
    PartitionNumber = [int]$part.PartitionNumber
    Offset = $part.Offset
+   DiskSignature = if ($layout -and $layout.PartitionStyle -eq "MBR" -and $layout.PSObject.Properties["DiskSignature"]) { $layout.DiskSignature } else { $null }
    Size = [int64]$part.Size
    DriveLetter = $letter
    VolumePath = $volPath
@@ -2751,6 +2758,10 @@ function Get-PartitionDevicePatterns($partObj) {
  return @($pats | Select-Object -Unique)
 }
 
+function Test-UefiFatFileSystem([string]$fileSystem) {
+ return ($fileSystem -match '^(?:FAT|FAT12|FAT16|FAT32)$')
+}
+
 function Get-RawPartitionFsHint([int]$diskNum, [int64]$offset) {
  if ($diskNum -lt 0 -or $offset -le 0) { return "" }
  $fsStream = $null
@@ -2935,18 +2946,18 @@ function Get-EfiSecureBootSignStatus([string]$fullEfiFilePath) {
  try {
   if (-not [System.IO.File]::Exists($fullEfiFilePath)) { return "Unknown" }
   $sig = Get-AuthenticodeSignature -LiteralPath $fullEfiFilePath -ErrorAction Stop
-  if (-not $sig -or $sig.Status -eq "NotSigned" -or $null -eq $sig.SignerCertificate) {
+  if (-not $sig -or $sig.Status -in @("NotSigned", "HashMismatch", "NotSupportedFileFormat", "Incompatible") -or $null -eq $sig.SignerCertificate) {
    return "Unsigned"
   }
   $subj = [string]$sig.SignerCertificate.Subject
   $iss  = [string]$sig.SignerCertificate.Issuer
-  if ($iss -match "(?i)Microsoft\s+Windows\s+Production\s+PCA" -or ($sig.Status -eq "Valid" -and $subj -match "(?i)CN=Microsoft\s+Windows\b")) {
+  if ($sig.Status -in @("Valid", "NotTrusted") -and ($iss -match "(?i)Microsoft\s+Windows\s+Production\s+PCA|Windows\s+UEFI\s+CA\s+2023" -or ($sig.Status -eq "Valid" -and $subj -match "(?i)CN=Microsoft\s+Windows(?:,|$)"))) {
    return "SignedWindowsPca"
   }
-  if ($sig.Status -eq "Valid" -or $subj -match "(?i)Microsoft" -or $iss -match "(?i)Microsoft") {
+  if ($sig.Status -in @("Valid", "NotTrusted") -and $iss -match "(?i)CN=Microsoft(?:\s+Corporation)?\s+UEFI\s+CA\b") {
    return "SignedUefiCa"
   }
-  return "Unsigned"
+  return "Unknown"
  } catch {
   return "Unknown"
  }
@@ -2960,13 +2971,60 @@ function Get-PartitionEfiSignStatus([string]$rootPath, [string]$efiRelPath, [boo
  if ($isRufusShim) {
   $drvRel = if ($payloadFs -match "^(?i)exFAT$") { "\EFI\Rufus\exfat_x64.efi" } else { "\EFI\Rufus\ntfs_x64.efi" }
   $drvFull = $r + $drvRel
-  if ([System.IO.File]::Exists($drvFull)) {
-   $drvStatus = Get-EfiSecureBootSignStatus $drvFull
-   if ($drvStatus -eq "Unsigned") { return "Unsigned" }
-   if ($drvStatus -eq "SignedUefiCa") { $mainSign = "SignedUefiCa" }
-  }
+  $drvStatus = Get-EfiSecureBootSignStatus $drvFull
+  if ($drvStatus -in @("Unsigned", "Unknown")) { return $drvStatus }
+  if ($drvStatus -eq "SignedUefiCa") { $mainSign = "SignedUefiCa" }
  }
  return $mainSign
+}
+
+function Get-UsbBootRootSignals([string]$rootPath) {
+ if (-not $rootPath) { return }
+ $root = $rootPath.TrimEnd('\')
+ $efi = $root + "\EFI"
+ $shimPath = ""
+ $hasGrub = $false
+ try {
+  if ([IO.Directory]::Exists($efi)) {
+   $directories = @($efi + "\BOOT") + @([IO.Directory]::GetDirectories($efi) | Sort-Object)
+   foreach ($directory in $directories) {
+    if (-not $shimPath -and [IO.File]::Exists($directory + "\shimx64.efi")) {
+     $shimPath = $directory.Substring($root.Length) + "\shimx64.efi"
+    }
+    if ([IO.File]::Exists($directory + "\grubx64.efi")) { $hasGrub = $true }
+   }
+  }
+ } catch {}
+ $hasMokManager = ([IO.File]::Exists($efi + "\BOOT\MokManager.efi") -or [IO.File]::Exists($efi + "\BOOT\mmx64.efi"))
+ $hasMokKey = ([IO.File]::Exists($root + "\ENROLL_THIS_KEY_IN_MOKMANAGER.cer") -or [IO.File]::Exists($efi + "\BOOT\ENROLL_THIS_KEY_IN_MOKMANAGER.cer"))
+ $windowsManagerPath = "\EFI\Microsoft\Boot\bootmgfw.efi"
+ return [PSCustomObject]@{
+  VentoyData = ([IO.File]::Exists($root + "\ventoy\ventoy.json") -or [IO.File]::Exists($root + "\ventoy.json") -or
+                [IO.File]::Exists($root + "\ventoy.dat") -or [IO.Directory]::Exists($efi + "\Ventoy"))
+  VentoySecureBootMarkers = ($hasMokManager -and $hasMokKey)
+  RufusShim = ([IO.Directory]::Exists($efi + "\Rufus"))
+  LinuxPayload = ([IO.Directory]::Exists($root + "\casper") -or [IO.Directory]::Exists($root + "\live") -or [IO.Directory]::Exists($root + "\isolinux"))
+  HasGrub = $hasGrub
+  LinuxShimPath = $shimPath
+  WindowsManagerPath = if ([IO.File]::Exists($root + $windowsManagerPath)) { $windowsManagerPath } else { "" }
+  WindowsPayload = [IO.File]::Exists($root + "\Windows\System32\winload.efi")
+ }
+}
+
+function Set-BootPartitionSignals($state, $signals, [string]$root, [string]$efiPath, [bool]$hasPayload) {
+ $state.HasEfiBinary = [bool]$efiPath
+ $state.HasPayload = $hasPayload
+ if (-not $signals) { return }
+ $state.HasPayload = ($hasPayload -or $signals.WindowsPayload)
+ $state.WindowsPayload = [bool]$signals.WindowsPayload
+ $state.WindowsManagerPath = [string]$signals.WindowsManagerPath
+ $state.LinuxLoader = ($signals.HasGrub -or [bool]$signals.LinuxShimPath)
+ $state.LinuxPayload = [bool]$signals.LinuxPayload
+ $state.LinuxShimPath = [string]$signals.LinuxShimPath
+ if ($state.LinuxShimPath) { $state.LinuxShimSign = Get-EfiSecureBootSignStatus ($root.TrimEnd('\') + $state.LinuxShimPath) }
+ if ($state.WindowsManagerPath) { $state.WindowsManagerSign = Get-EfiSecureBootSignStatus ($root.TrimEnd('\') + $state.WindowsManagerPath) }
+ $state.VentoySecureBootMarkers = [bool]$signals.VentoySecureBootMarkers
+ $state.VentoyData = ($state.VentoyData -or $signals.VentoyData)
 }
 
 function Get-PhysicalUsbInfo([array]$usbDisks, [array]$internalDisks = @(), [bool]$probeHiddenCandidates = $true, $inventory = $null) {
@@ -3005,14 +3063,20 @@ function Get-PhysicalUsbInfo([array]$usbDisks, [array]$internalDisks = @(), [boo
   $candidateHiddenParts = New-Object System.Collections.ArrayList
 
   $hasLegacyBoot = $false
-  $diskIsVentoy = $false
   $diskIsUefiNtfs = $false
+  $rufusPayloadFs = ""
+  $ventoyEspPart = 0
+  $diskStyle = [string]$disk.PartitionStyle
+  if ($diskStyle -notin @("MBR", "GPT")) {
+   if (@($parts | Where-Object { $_.GptType }).Count) { $diskStyle = "GPT" }
+   elseif (@($parts | Where-Object { $null -ne $_.MbrType }).Count) { $diskStyle = "MBR" }
+  }
   $isSelfUsb = (($null -ne $disk.PSObject.Properties["IsSelfHostUsb"] -and [bool]$disk.IsSelfHostUsb) -or ($selfLoc.DiskNumber -ge 0 -and $dNum -eq $selfLoc.DiskNumber))
   $wasPresentAtBoot = ($null -ne $disk.PSObject.Properties["WasPresentAtOsBoot"] -and [bool]$disk.WasPresentAtOsBoot)
   $arrivalState = if ($disk.PSObject.Properties["ArrivalState"]) { $disk.ArrivalState } elseif ($wasPresentAtBoot) { "AtBoot" } else { "Unknown" }
   $hasZeroMbrSig = if ($null -ne $disk.PSObject.Properties["MockZeroMbrSignature"]) {
    [bool]$disk.MockZeroMbrSignature
-  } elseif ((-not $hasMockParts) -and ([string]$disk.PartitionStyle -eq "MBR")) {
+  } elseif ((-not $hasMockParts) -and ($diskStyle -eq "MBR")) {
    Test-MbrZeroSignature $dNum
   } else { $false }
   $peLabel = ""
@@ -3036,7 +3100,6 @@ function Get-PhysicalUsbInfo([array]$usbDisks, [array]$internalDisks = @(), [boo
   $fallbackBootDev = ""
   $fallbackBootNtDev = ""
   $fallbackEfiPath = ""
-  $fallbackFs = ""
   $fallbackSignStatus = "Unknown"
 
   $rawModel = if ($disk.FriendlyName) { [string]$disk.FriendlyName } else { "USB Disk" }
@@ -3108,13 +3171,16 @@ function Get-PhysicalUsbInfo([array]$usbDisks, [array]$internalDisks = @(), [boo
     $fs = Get-RawPartitionFsHint $dNum ([int64]$p.Offset)
    }
 
-   $isPartVentoy = ($volLabel -match "(?i)^(VTOYEFI|VENTOY)$")
    $isPartRufusShim = ($volLabel -match "(?i)^UEFI_NTFS$")
    $isEfiGpt = ($p.GptType -eq $script:GptEfiGuid)
    $isRecovGpt = ($p.GptType -eq $script:GptRecoveryGuid)
    $isEfiMbr = ($null -ne $p.MbrType -and ($script:MbrEfiFatTypes -contains [int]$p.MbrType))
    $isStrictEspType = $isEfiGpt -or ($null -ne $p.MbrType -and [int]$p.MbrType -eq 239)
-   $isTrueFatFs = ($fs -match "^(?i)(FAT|FAT12|FAT16|FAT32)$")
+   $isTrueFatFs = Test-UefiFatFileSystem $fs
+   $isPartVentoyEsp = (($isTrueFatFs -or -not $fs) -and
+    (($volLabel -ieq "VTOYEFI") -or ($null -ne $p.MbrType -and [int]$p.MbrType -eq 239) -or
+     ($isEfiGpt -and [int64]$p.Size -eq 32MB)))
+   if ($fs -in @("NTFS", "exFAT") -and -not $rufusPayloadFs) { $rufusPayloadFs = $fs }
    $isBootLabel = ($volLabel -match "(?i)^(VTOYEFI|VENTOY|UEFI_NTFS|PHOENIXPE.*|WINPE.*|ESD-USB|ESD-ISO|HBCD_PE|EFI|BOOT)$")
 
    $probeRoot = if ($p.PSObject.Properties["MockProbeRoot"] -and $p.MockProbeRoot) {
@@ -3123,26 +3189,24 @@ function Get-PhysicalUsbInfo([array]$usbDisks, [array]$internalDisks = @(), [boo
     if ($pLtr -and (Test-FsEntryExists "$($pLtr):\")) { "$($pLtr):\" }
     elseif ($volGuidPath -and (Test-FsEntryExists $volGuidPath)) { $volGuidPath }
    }
+   $rootSignals = Get-UsbBootRootSignals $probeRoot
    $efiRelPath = if ($probeRoot) { Find-BestEfiBinaryOnRoot $probeRoot } else { "" }
+   $ventoyDefaultPath = "\EFI\BOOT\BOOTX64.EFI"
+   if ($isPartVentoyEsp -and $probeRoot -and [IO.File]::Exists($probeRoot.TrimEnd('\') + $ventoyDefaultPath)) {
+    $efiRelPath = $ventoyDefaultPath
+   }
    $hasOsPayload = if ($probeRoot) { Test-BootableOsPayloadOnRoot $probeRoot } else { $false }
    $hasLegFiles = if ($probeRoot) { Test-LegacyBootOnRoot $probeRoot } else { $false }
    $mgrTag = if ($probeRoot) { Get-MultiBootManagerTagOnRoot $probeRoot } else { "" }
    if ($mgrTag) { [void]$multiBootManagers.Add($mgrTag) }
 
    if ($probeRoot) {
-    $rClean = $probeRoot.TrimEnd('\')
-    if ([System.IO.File]::Exists(($rClean + "\ventoy\ventoy.json")) -or [System.IO.File]::Exists(($rClean + "\ventoy.dat")) -or [System.IO.Directory]::Exists(($rClean + "\EFI\Ventoy"))) {
-     $isPartVentoy = $true
-    }
-    if ([System.IO.File]::Exists(($rClean + "\EFI\Rufus\ntfs_x64.efi")) -or [System.IO.Directory]::Exists(($rClean + "\EFI\Rufus"))) {
-     $isPartRufusShim = $true
-    }
+    $isPartRufusShim = ($isPartRufusShim -or $rootSignals.RufusShim)
     foreach ($vl in @(Get-DistinctEfiVendorLoadersOnRoot $probeRoot)) {
      [void]$efiVendorLoaders.Add($vl)
     }
    }
 
-   if ($isPartVentoy) { $diskIsVentoy = $true; $anyVentoy = $true }
    if ($isPartRufusShim) { $diskIsUefiNtfs = $true; $anyUefiNtfs = $true }
    if ($hasLegFiles) { $hasLegacyBoot = $true }
 
@@ -3168,8 +3232,21 @@ function Get-PhysicalUsbInfo([array]$usbDisks, [array]$internalDisks = @(), [boo
     IsFat = [bool]$partIsFat
     IsEsp = [bool]$isStrictEspType
     IsRufusShim = [bool]$isPartRufusShim
-    HasPayload = [bool]$hasOsPayload
+    VentoyEsp = $isPartVentoyEsp
+    VentoyLabel = ($volLabel -ieq "VTOYEFI")
+    VentoyData = ($volLabel -ieq "VENTOY")
+    VentoySecureBootMarkers = $false
+    HasPayload = $false
+    HasEfiBinary = $false
+    LinuxPayload = $false
+    LinuxLoader = $false
+    LinuxShimPath = ""
+    LinuxShimSign = "Unknown"
+    WindowsManagerPath = ""
+    WindowsManagerSign = "Unknown"
+    WindowsPayload = $false
    }
+   Set-BootPartitionSignals $partStates[$pNum] $rootSignals $probeRoot $efiRelPath $hasOsPayload
 
    $partScore = -1
    $prefDev = if ($pLtr) { "partition=$($pLtr):" } elseif ($ntVolDev) { $ntVolDev } else { "" }
@@ -3178,6 +3255,7 @@ function Get-PhysicalUsbInfo([array]$usbDisks, [array]$internalDisks = @(), [boo
      $partScore = 105
      if ($isEfiGpt -or [int64]$p.Size -le 4GB -or $volLabel -match "(?i)^(UEFI_NTFS|VTOYEFI|EFI|BOOT|SYSTEM)$") { $partScore = 115 }
      if ($isStrictEspType) { $partScore = 120 }
+     if ($isPartVentoyEsp -and $volLabel -ieq "VTOYEFI") { $partScore = 125 }
     } else {
      $partScore = if ($hasOsPayload) { 78 } else { 72 }
      if ($prefDev -and $partScore -gt $bestFallbackScore) {
@@ -3185,7 +3263,6 @@ function Get-PhysicalUsbInfo([array]$usbDisks, [array]$internalDisks = @(), [boo
       $fallbackBootDev = $prefDev
       $fallbackBootNtDev = $ntVolDev
       $fallbackEfiPath = $efiRelPath
-      $fallbackFs = $fs
       $fallbackSignStatus = $partSign
      }
     }
@@ -3220,8 +3297,10 @@ function Get-PhysicalUsbInfo([array]$usbDisks, [array]$internalDisks = @(), [boo
    }
   }
 
-  if ($probeHiddenCandidates -and (-not $hasMockParts) -and $candidateHiddenParts.Count -gt 0 -and $bestScore -lt 120) {
+  $hasVentoyDataMarker = @($partStates.Values | Where-Object { $_.VentoyData -and -not $_.VentoyLabel }).Count -gt 0
+  if ($probeHiddenCandidates -and (-not $hasMockParts) -and $candidateHiddenParts.Count -gt 0 -and ($bestScore -lt 120 -or $hasVentoyDataMarker)) {
    foreach ($hpNum in @($candidateHiddenParts)) {
+    $stObj = $partStates[[int]$hpNum]
     $probeInfo = Invoke-WithEspMount $dNum ([int]$hpNum) "" {
      param($drv)
      $rRoot = "$($drv):\"
@@ -3230,21 +3309,29 @@ function Get-PhysicalUsbInfo([array]$usbDisks, [array]$internalDisks = @(), [boo
      $fLeg = Test-LegacyBootOnRoot $rRoot
      $fMgr = Get-MultiBootManagerTagOnRoot $rRoot
      $fVens = @(Get-DistinctEfiVendorLoadersOnRoot $rRoot)
-     $fVty = ([System.IO.File]::Exists(($rRoot + "ventoy\ventoy.json")) -or [System.IO.File]::Exists(($rRoot + "ventoy.dat")) -or [System.IO.Directory]::Exists(($rRoot + "EFI\Ventoy")))
-     $fRuf = ([System.IO.File]::Exists(($rRoot + "EFI\Rufus\ntfs_x64.efi")) -or [System.IO.Directory]::Exists(($rRoot + "EFI\Rufus")))
+     $signals = Get-UsbBootRootSignals $rRoot
+     $fRuf = ($stObj.IsRufusShim -or $signals.RufusShim)
      $fFs = ""
+     $fLabel = ""
      try {
       $hDi = New-Object System.IO.DriveInfo ($drv)
-      if ($hDi.IsReady) { $fFs = [string]$hDi.DriveFormat }
+      if ($hDi.IsReady) {
+       $fFs = [string]$hDi.DriveFormat
+       $fLabel = [string]$hDi.VolumeLabel
+      }
      } catch {}
-     $fSign = if ($fEfi) { Get-PartitionEfiSignStatus $rRoot $fEfi $fRuf $(if ($fallbackFs) { $fallbackFs } else { "NTFS" }) } else { "Unknown" }
+     $fVtyLabel = ($fLabel -ieq "VTOYEFI")
+     if (($fVtyLabel -or $stObj.VentoyEsp) -and [IO.File]::Exists($rRoot.TrimEnd('\') + "\EFI\BOOT\BOOTX64.EFI")) {
+      $fEfi = "\EFI\BOOT\BOOTX64.EFI"
+     }
+     Set-BootPartitionSignals $stObj $signals $rRoot $fEfi $fPay
+     $fSign = if ($fEfi) { Get-PartitionEfiSignStatus $rRoot $fEfi $fRuf $(if ($rufusPayloadFs) { $rufusPayloadFs } else { "NTFS" }) } else { "Unknown" }
      return [PSCustomObject]@{
       EfiRelPath = $fEfi
-      HasPayload = $fPay
       HasLegacy = $fLeg
       MgrTag = $fMgr
       Vendors = $fVens
-      IsVentoy = $fVty
+      VentoyLabel = $fVtyLabel
       IsRufusShim = $fRuf
       FileSystem = $fFs
       SignStatus = $fSign
@@ -3253,25 +3340,23 @@ function Get-PhysicalUsbInfo([array]$usbDisks, [array]$internalDisks = @(), [boo
     if ($probeInfo -and $probeInfo -ne "MOUNT_FAIL") {
      if ($probeInfo.MgrTag) { [void]$multiBootManagers.Add($probeInfo.MgrTag) }
      foreach ($pv in @($probeInfo.Vendors)) { [void]$efiVendorLoaders.Add($pv) }
-     if ($probeInfo.IsVentoy) { $diskIsVentoy = $true; $anyVentoy = $true }
      if ($probeInfo.IsRufusShim) { $diskIsUefiNtfs = $true; $anyUefiNtfs = $true }
      if ($probeInfo.HasLegacy) { $hasLegacyBoot = $true }
-     $isHiddenFat = $probeInfo.FileSystem -match "^(?i)(FAT|FAT12|FAT16|FAT32)$"
-     if ($partStates.ContainsKey([int]$hpNum)) {
-      $stObj = $partStates[[int]$hpNum]
-      $stObj.HasUefi = [bool]$probeInfo.EfiRelPath
-      $stObj.IsFat = [bool]$isHiddenFat
-      $stObj.IsRufusShim = [bool]$probeInfo.IsRufusShim
-      $stObj.HasPayload = ($stObj.HasPayload -or [bool]$probeInfo.HasPayload)
-     }
+     $isHiddenFat = Test-UefiFatFileSystem $probeInfo.FileSystem
+     $stObj.HasUefi = [bool]$probeInfo.EfiRelPath
+     $stObj.IsFat = [bool]$isHiddenFat
+     $stObj.IsRufusShim = [bool]$probeInfo.IsRufusShim
+     $stObj.VentoyLabel = ($stObj.VentoyLabel -or $probeInfo.VentoyLabel)
+     $stObj.VentoyEsp = ($isHiddenFat -and ($stObj.VentoyEsp -or $stObj.VentoyLabel))
      $hiddenScore = if ($isHiddenFat) { 105 } elseif ($probeInfo.HasPayload) { 78 } else { 72 }
-     if ($isHiddenFat -and $partStates.ContainsKey([int]$hpNum) -and $stObj.IsEsp) { $hiddenScore = 120 }
+     if ($isHiddenFat -and $stObj.IsEsp) { $hiddenScore = 120 }
+     if ($stObj.VentoyEsp -and $stObj.VentoyLabel) { $hiddenScore = 125 }
      if ($probeInfo.EfiRelPath -and ((-not $bestEfiPath) -or $hiddenScore -gt $bestScore)) {
       $bestScore = $hiddenScore
       $bestPartNum = [int]$hpNum
-      $bestBootDev = ""
-      $bestBootNtDev = ""
       $hpObj = $parts | Where-Object { [int]$_.PartitionNumber -eq [int]$hpNum } | Select-Object -First 1
+      $bestBootNtDev = if ($hpObj.NtDevice) { "partition=" + $hpObj.NtDevice } else { "" }
+      $bestBootDev = $bestBootNtDev
       $bestPartGuid = if ($hpObj -and $hpObj.PSObject.Properties["Guid"]) { [string]$hpObj.Guid } else { "" }
       $bestPartPatterns = if ($hpObj) { @(Get-PartitionDevicePatterns $hpObj) } else { @() }
       $bestEfiPath = $probeInfo.EfiRelPath
@@ -3284,13 +3369,35 @@ function Get-PhysicalUsbInfo([array]$usbDisks, [array]$internalDisks = @(), [boo
    }
   }
 
+  foreach ($partNumber in @($partStates.Keys | Sort-Object { -[int]$partStates[$_].VentoyLabel }, { [int]$_ })) {
+   $partState = $partStates[$partNumber]
+   if ($partState.VentoyEsp -and $partState.HasUefi -and
+       @($partStates.Keys | Where-Object { $_ -ne $partNumber -and $partStates[$_].VentoyData }).Count -gt 0) {
+    $ventoyEspPart = [int]$partNumber
+    break
+   }
+  }
+  $diskIsVentoy = ($ventoyEspPart -gt 0)
+  if ($diskIsVentoy) { $anyVentoy = $true }
+
   $hasUefiBoot = $false
   $hasFatBootPart = $false
   $diskHasOsPayload = $false
   $nonShimEfiPartCount = 0
   $dedicatedFatEspOnlyCount = 0
   $bootPayloadPartCount = 0
-  foreach ($psVal in $partStates.Values) {
+  $hasWindowsPayload = $false
+  $hasWindowsManager = $false
+  $hasLinuxPayload = $false
+  $hasLinuxLoader = $false
+  $hasIndependentVentoyEfi = $false
+  foreach ($partNumber in $partStates.Keys) {
+   $psVal = $partStates[$partNumber]
+   $hasWindowsPayload = ($hasWindowsPayload -or $psVal.WindowsPayload)
+   $hasWindowsManager = ($hasWindowsManager -or [bool]$psVal.WindowsManagerPath)
+   $hasLinuxPayload = ($hasLinuxPayload -or $psVal.LinuxPayload)
+   $hasLinuxLoader = ($hasLinuxLoader -or $psVal.LinuxLoader)
+   if ($diskIsVentoy -and $partNumber -ne $ventoyEspPart -and $psVal.HasEfiBinary) { $hasIndependentVentoyEfi = $true }
    if ($psVal.HasPayload) {
     $diskHasOsPayload = $true
     $bootPayloadPartCount++
@@ -3307,8 +3414,8 @@ function Get-PhysicalUsbInfo([array]$usbDisks, [array]$internalDisks = @(), [boo
    }
   }
 
-  if ($bestShimRoot -and $bestEfiPath -and $fallbackFs) {
-   $bestSignStatus = Get-PartitionEfiSignStatus $bestShimRoot $bestEfiPath $true $fallbackFs
+  if ($bestShimRoot -and $bestEfiPath -and $rufusPayloadFs) {
+   $bestSignStatus = Get-PartitionEfiSignStatus $bestShimRoot $bestEfiPath $true $rufusPayloadFs
   }
   $secSignStatus = $bestSignStatus
   if ($diskIsUefiNtfs -and $fallbackSignStatus -eq "Unsigned") {
@@ -3316,7 +3423,7 @@ function Get-PhysicalUsbInfo([array]$usbDisks, [array]$internalDisks = @(), [boo
   }
 
   $uniqMgrs = @($multiBootManagers | Select-Object -Unique)
-  $uniqVendors = @($efiVendorLoaders | Select-Object -Unique)
+  $uniqVendors = @($efiVendorLoaders | Where-Object { -not $diskIsVentoy -or $_ -ne "Ventoy" } | Select-Object -Unique)
   $isSingleEspPlusSinglePayloadPair = ($nonShimEfiPartCount -eq 2 -and $dedicatedFatEspOnlyCount -eq 1 -and $bootPayloadPartCount -eq 1)
 
   $isMultiBoot = $false
@@ -3324,6 +3431,9 @@ function Get-PhysicalUsbInfo([array]$usbDisks, [array]$internalDisks = @(), [boo
   if ($uniqMgrs.Count -gt 0) {
    $isMultiBoot = $true
    $multiBootReason = [string]::Format((U "\uBA40\uD2F0 \uBD80\uD305 \uB9E4\uB2C8\uC800 \uAD6C\uC870 \uAC10\uC9C0 ({0})"), ($uniqMgrs -join ", "))
+  } elseif ($diskIsVentoy) {
+   $isMultiBoot = ($hasIndependentVentoyEfi -or $uniqVendors.Count -gt 0)
+   if ($isMultiBoot) { $multiBootReason = U "Ventoy + \uBCC4\uB3C4 EFI \uBD80\uD2B8 \uB85C\uB354" }
   } elseif ($uniqVendors.Count -ge 2) {
    $isMultiBoot = $true
    $multiBootReason = [string]::Format((U "\uB2E8\uC77C EFI \uB0B4 \uB2E4\uC911 \uBD80\uD2B8\uB85C\uB354 \uAC10\uC9C0 ({0})"), ($uniqVendors -join ", "))
@@ -3335,7 +3445,27 @@ function Get-PhysicalUsbInfo([array]$usbDisks, [array]$internalDisks = @(), [boo
    $multiBootReason = [string]::Format((U "\uB3C5\uB9BD\uB41C \uB2E4\uC911 EFI \uBD80\uD305 \uD30C\uD2F0\uC158 \uAC10\uC9C0 ({0}\uAC1C)"), $nonShimEfiPartCount)
   }
 
-  $isBootable = ($hasUefiBoot -or $hasLegacyBoot -or $diskHasOsPayload -or $diskIsVentoy)
+  $isBootable = ($hasUefiBoot -or $hasLegacyBoot -or $diskHasOsPayload)
+  $bestState = $partStates[$bestPartNum]
+  $mediaProfile = if ($isMultiBoot) { "MultiOsBootManager" }
+   elseif ($diskIsVentoy) { "Ventoy" }
+   elseif ($isBootable -and -not $hasUefiBoot) { "LegacyMbrOnly" }
+   elseif ($diskIsUefiNtfs -and $rufusPayloadFs) { "RufusUefiNtfs" }
+   elseif ($hasWindowsPayload -and $hasWindowsManager) { "WindowsToGo" }
+   elseif ($hasLinuxLoader -or ($hasLinuxPayload -and $hasUefiBoot)) { "LinuxLiveOrGrub" }
+   elseif ($isBootable) { "StandardWinPE" }
+  if ($mediaProfile -eq "WindowsToGo" -and $bestState -and $bestState.WindowsManagerPath) {
+   $bestEfiPath = $bestState.WindowsManagerPath
+   $secSignStatus = $bestState.WindowsManagerSign
+  }
+  $mediaDetail = switch ($mediaProfile) {
+   "Ventoy" { $diskStyle }
+   "RufusUefiNtfs" { $rufusPayloadFs }
+   "MultiOsBootManager" { if ($uniqMgrs.Count) { $uniqMgrs -join ", " } else { "Multiple boot targets" } }
+   "LegacyMbrOnly" { "MBR" }
+   default { $bestBootFs }
+  }
+  $bestPart = $parts | Where-Object { [int]$_.PartitionNumber -eq $bestPartNum } | Select-Object -First 1
   $canDirectBoot = ([bool]$bestEfiPath -and ([bool]$bestBootDev -or $bestPartNum -gt 0)) -or ($hasUefiBoot -and $candidateHiddenParts.Count -gt 0)
   if ($hasUefiBoot -or $canDirectBoot) { $anyEfiReadyUsb = $true }
   if ($canDirectBoot) { $anyDirectBootUsb = $true }
@@ -3360,7 +3490,8 @@ function Get-PhysicalUsbInfo([array]$usbDisks, [array]$internalDisks = @(), [boo
    IsSelfHostUsb = $isSelfUsb
    ArrivalState = $arrivalState
    WasPresentAtOsBoot = $wasPresentAtBoot
-   HasZeroMbrSignature = [bool]$hasZeroMbrSig
+   HasZeroMbrSignature = ($hasZeroMbrSig -or ($diskStyle -eq "MBR" -and $bestPart -and $bestPart.PSObject.Properties["DiskSignature"] -and $null -ne $bestPart.DiskSignature -and $bestPart.DiskSignature -eq 0))
+   PartitionStyle = $diskStyle
    IsEspPayloadPair = [bool]$isSingleEspPlusSinglePayloadPair
    PreviousDirectBootSkipped = $false
    IsBootable = $isBootable
@@ -3372,8 +3503,17 @@ function Get-PhysicalUsbInfo([array]$usbDisks, [array]$internalDisks = @(), [boo
    CanDirectEfiBoot = $canDirectBoot
    IsMultiBoot = $isMultiBoot
    MultiBootReason = $multiBootReason
+   BootMediaProfile = [string]$mediaProfile
+   BootMediaDetail = [string]$mediaDetail
    SecureBootSignStatus = $secSignStatus
+   VentoySecureBootMarkers = ($bestState -and [bool]$bestState.VentoySecureBootMarkers)
+   LinuxShimEfiRelPath = if ($bestState) { [string]$bestState.LinuxShimPath } else { "" }
+   LinuxShimSignStatus = if ($bestState) { [string]$bestState.LinuxShimSign } else { "Unknown" }
    BestBootPartNum = $bestPartNum
+   BestBootPartOffset = if ($bestPart -and $bestPart.PSObject.Properties["Offset"]) { $bestPart.Offset } else { $null }
+   BestBootPartSize = if ($bestPart) { $bestPart.Size } else { $null }
+   BestBootMbrType = if ($bestPart) { $bestPart.MbrType } else { $null }
+   BestBootDiskSignature = if ($bestPart -and $bestPart.PSObject.Properties["DiskSignature"]) { $bestPart.DiskSignature } else { $null }
    BestBootPartGuid = $bestPartGuid
    BestBootPartDisplay = $bestPartDisplay
    BestBootDevice = $bestBootDev
@@ -3681,6 +3821,17 @@ function Remove-DirectUsbBcdObject([string]$entryGuid) {
 }
 
 # Register a verified 1-time UEFI firmware boot entry (with /addlast orphan-GC protection + read-back verification)
+function Get-BcdPartitionIdentity([string]$device) {
+ $token = ($device.Trim() -replace '^partition=', '').TrimEnd('\')
+ if ($token -match '^\\Device\\HarddiskVolume[0-9]+$') { return $token }
+ if ($token -match '^[a-z]:$') {
+  $ntDevice = Resolve-DosDeviceTarget $token
+  if ($ntDevice -match '^\\Device\\HarddiskVolume[0-9]+$') { return $ntDevice }
+  return $token
+ }
+ return ""
+}
+
 function Invoke-DirectUsbEfiBootSetup($usbDiskItem, [bool]$allowNonFatFallback = $true) {
  if (-not $usbDiskItem) {
   return [PSCustomObject]@{ Success = $false; Guid = ""; Device = ""; Path = ""; UnsafeToReboot = $false; Error = "NO_USB_ITEM" }
@@ -3690,10 +3841,18 @@ function Invoke-DirectUsbEfiBootSetup($usbDiskItem, [bool]$allowNonFatFallback =
  $targetNtDev = if ($usbDiskItem.PSObject.Properties["BestBootNtDevice"]) { [string]$usbDiskItem.BestBootNtDevice } else { "" }
  $targetPath = if ($usbDiskItem.PSObject.Properties["BestEfiRelPath"]) { [string]$usbDiskItem.BestEfiRelPath } else { "" }
 
+ $useSelectedEfi = ($usbDiskItem.IsVentoy -or $usbDiskItem.BootMediaProfile -eq "WindowsToGo" -or
+  ($usbDiskItem.LinuxShimEfiRelPath -and $targetPath -eq $usbDiskItem.LinuxShimEfiRelPath))
+ $selectedPath = $targetPath
+ if ($usbDiskItem.IsVentoy) {
+  $allowNonFatFallback = $false
+  $selectedPath = "\EFI\BOOT\BOOTX64.EFI"
+  if ($targetPath -ne $selectedPath) { $targetPath = "" }
+ }
+
  $registerBcd = {
   param([string]$devTok, [string]$altDevTok, [string]$efiPath)
   $entryLabel = $script:FirmwareEntryLabel
-  $unknownRe = "^(?i)(unknown|" + (U "\uC54C\s*\uC218\s*\uC5C6\uC74C") + ")(\s|$)"
 
   $crObj = New-FirmwareApplicationBcdObject $entryLabel
   if (-not $crObj.Success -or -not $crObj.Guid) {
@@ -3706,6 +3865,7 @@ function Invoke-DirectUsbEfiBootSetup($usbDiskItem, [bool]$allowNonFatFallback =
   $tryDevices = @($devTok)
   if ($altDevTok -and $altDevTok -ne $devTok) { $tryDevices += $altDevTok }
 
+  $expectedDevices = @($tryDevices | ForEach-Object { Get-BcdPartitionIdentity $_ } | Where-Object { $_ } | Select-Object -Unique)
   $devVerified = $false
   $usedDev = $devTok
   $lastDevErr = ""
@@ -3731,12 +3891,8 @@ function Invoke-DirectUsbEfiBootSetup($usbDiskItem, [bool]$allowNonFatFallback =
    }
    $rbDev = ([string]$parsedNew[0].Device).Trim()
    $rbPth = ([string]$parsedNew[0].Path).Trim()
-   $readbackMatches = ($tryDevices -contains $rbDev)
-   if (-not $readbackMatches -and $rbDev -match '^partition=([a-z]:)$') {
-    $ntDevice = Resolve-DosDeviceTarget $matches[1]
-    $readbackMatches = ($ntDevice -and $tryDevices -contains ("partition=" + $ntDevice))
-   }
-   if ($readbackMatches -and ($rbDev -notmatch $unknownRe) -and $rbPth -eq $efiPath) {
+   $readbackDevice = Get-BcdPartitionIdentity $rbDev
+   if ($readbackDevice -and $expectedDevices -contains $readbackDevice -and $rbPth -eq $efiPath) {
     $devVerified = $true
     break
    }
@@ -3766,7 +3922,7 @@ function Invoke-DirectUsbEfiBootSetup($usbDiskItem, [bool]$allowNonFatFallback =
  }
 
  $lastErr = U "USB \uB0B4\uC5D0\uC11C UEFI \uBD80\uD305 \uD30C\uC77C(.efi)\uC744 \uCC3E\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4."
- $targetIsFat = $usbDiskItem.PSObject.Properties["BestBootFs"] -and $usbDiskItem.BestBootFs -match '^(?:FAT|FAT12|FAT16|FAT32)$'
+ $targetIsFat = Test-UefiFatFileSystem $usbDiskItem.BestBootFs
  if ($targetDev -and $targetPath -and ($allowNonFatFallback -or $targetIsFat)) {
   $primaryRes = (& $registerBcd $targetDev $targetNtDev $targetPath)
   if ($primaryRes.Success -or $primaryRes.StoreUnavailable -or $primaryRes.UnsafeToReboot) { return $primaryRes }
@@ -3778,12 +3934,12 @@ function Invoke-DirectUsbEfiBootSetup($usbDiskItem, [bool]$allowNonFatFallback =
   if ($targetDev -notmatch '^partition=[A-Za-z]:$' -and $usbDiskItem.PSObject.Properties["BestBootPartNum"] -and [int]$usbDiskItem.BestBootPartNum -gt 0) {
    [void]$partsToProbe.Add([int]$usbDiskItem.BestBootPartNum)
   }
-  if ($usbDiskItem.PSObject.Properties["CandidatePartNums"] -and $usbDiskItem.CandidatePartNums) {
+  if (-not $useSelectedEfi -and $usbDiskItem.PSObject.Properties["CandidatePartNums"] -and $usbDiskItem.CandidatePartNums) {
    foreach ($cpn in @($usbDiskItem.CandidatePartNums)) {
     if ([int]$cpn -gt 0 -and -not $partsToProbe.Contains([int]$cpn)) { [void]$partsToProbe.Add([int]$cpn) }
    }
   }
-  if ($partsToProbe.Count -eq 0) {
+  if (-not $useSelectedEfi -and $partsToProbe.Count -eq 0) {
    foreach ($up in @(Get-DiskPartitionsNormalized $diskNum | Where-Object { -not $_.DriveLetter -and $_.GptType -ne $script:GptMsrGuid -and $_.Size -gt 0 })) {
     [void]$partsToProbe.Add([int]$up.PartitionNumber)
    }
@@ -3795,9 +3951,11 @@ function Invoke-DirectUsbEfiBootSetup($usbDiskItem, [bool]$allowNonFatFallback =
    param($drv)
    if (-not $allowNonFatFallback) {
     try { $mountedFs = ([IO.DriveInfo]::new($drv)).DriveFormat } catch { return $null }
-    if ($mountedFs -notmatch '^(?:FAT|FAT12|FAT16|FAT32)$') { return $null }
+    if (-not (Test-UefiFatFileSystem $mountedFs)) { return $null }
    }
-   $foundEfi = Find-BestEfiBinaryOnRoot "$($drv):\"
+   $foundEfi = if ($useSelectedEfi) {
+    if ($selectedPath -and [IO.File]::Exists("$($drv):$selectedPath")) { $selectedPath }
+   } else { Find-BestEfiBinaryOnRoot "$($drv):\" }
    if (-not $foundEfi) { return $null }
    $ntD = Resolve-DosDeviceTarget "$($drv):"
    $altD = if ($ntD) { "partition=" + $ntD } else { "" }
@@ -3812,7 +3970,7 @@ function Invoke-DirectUsbEfiBootSetup($usbDiskItem, [bool]$allowNonFatFallback =
  $fbDev = if ($usbDiskItem.PSObject.Properties["FallbackBootDevice"]) { [string]$usbDiskItem.FallbackBootDevice } else { "" }
  $fbNtDev = if ($usbDiskItem.PSObject.Properties["FallbackBootNtDevice"]) { [string]$usbDiskItem.FallbackBootNtDevice } else { "" }
  $fbPath = if ($usbDiskItem.PSObject.Properties["FallbackEfiRelPath"]) { [string]$usbDiskItem.FallbackEfiRelPath } else { "" }
- if ($allowNonFatFallback -and $fbDev -and $fbPath) {
+ if (-not $useSelectedEfi -and $allowNonFatFallback -and $fbDev -and $fbPath) {
   return (& $registerBcd $fbDev $fbNtDev $fbPath)
  }
 
@@ -3887,9 +4045,21 @@ function Set-UefiBootVariable([string]$name, [byte[]]$data) {
 }
 
 function New-GptEfiLoadOption([uint32]$partitionNumber, [uint64]$firstLba, [uint64]$lbaCount, [guid]$partitionGuid, [string]$efiPath) {
- if (-not $partitionNumber -or -not $firstLba -or -not $lbaCount -or $partitionGuid -eq [guid]::Empty -or
+ if ($partitionGuid -eq [guid]::Empty) { throw "Invalid GPT partition GUID" }
+ return ,(New-EfiHardDriveLoadOption $partitionNumber $firstLba $lbaCount ($partitionGuid.ToByteArray()) 2 $efiPath)
+}
+
+function New-MbrEfiLoadOption([uint32]$partitionNumber, [uint64]$firstLba, [uint64]$lbaCount, [uint32]$diskSignature, [string]$efiPath) {
+ if (-not $diskSignature -or $partitionNumber -gt 4) { throw "Invalid MBR disk signature or primary partition number" }
+ $signature = [byte[]]::new(16)
+ [BitConverter]::GetBytes($diskSignature).CopyTo($signature, 0)
+ return ,(New-EfiHardDriveLoadOption $partitionNumber $firstLba $lbaCount $signature 1 $efiPath)
+}
+
+function New-EfiHardDriveLoadOption([uint32]$partitionNumber, [uint64]$firstLba, [uint64]$lbaCount, [byte[]]$signature, [byte]$partitionFormat, [string]$efiPath) {
+ if (-not $partitionNumber -or -not $firstLba -or -not $lbaCount -or
      $efiPath -notmatch '^\\EFI\\(?:[^\\/:*?"<>|\x00-\x1f]+\\)*[^\\/:*?"<>|\x00-\x1f]+\.efi$' -or
-     $efiPath -match '\\\.\.?(?:\\|$)') { throw "Invalid GPT EFI load option" }
+     $efiPath -match '\\\.\.?(?:\\|$)') { throw "Invalid EFI hard drive load option" }
  $description = [Text.Encoding]::Unicode.GetBytes("OneClick USB Boot (BootNext)" + [char]0)
  $file = [Text.Encoding]::Unicode.GetBytes($efiPath + [char]0)
  $pathLength = 42 + 4 + $file.Length + 4
@@ -3905,8 +4075,9 @@ function New-GptEfiLoadOption([uint32]$partitionNumber, [uint64]$firstLba, [uint
   $writer.Write($partitionNumber)
   $writer.Write($firstLba)
   $writer.Write($lbaCount)
-  $writer.Write($partitionGuid.ToByteArray())
-  $writer.Write([byte[]]@(2, 2)) # GPT partition table and GUID signature
+  $writer.Write($signature)
+  $writer.Write($partitionFormat)
+  $writer.Write($partitionFormat) # MBR and GPT signature types match their format codes
   $writer.Write([byte[]]@(4, 4)) # Media File Path device path
   $writer.Write([uint16](4 + $file.Length))
   $writer.Write($file)
@@ -4012,9 +4183,40 @@ function Register-UefiBootNext([byte[]]$option) {
  return $result
 }
 
+function Get-UefiVariableUsbBootMethod($usb) {
+ if (-not $usb.BestEfiRelPath -or -not (Test-UefiFatFileSystem $usb.BestBootFs)) { return }
+ if ($usb.BestBootPartGuid) { return "UEFI Variable GPT" }
+ if ($usb.PartitionStyle -eq "MBR" -and -not $usb.HasZeroMbrSignature -and
+     $usb.BestBootPartNum -in (1..4) -and $usb.BestBootMbrType -in $script:MbrEfiFatTypes) {
+  return "UEFI Variable MBR"
+ }
+}
+
+function New-UsbEfiLoadOptionForLayout($usb, $disk, $layout) {
+ $method = Get-UefiVariableUsbBootMethod $usb
+ if (-not $method -or -not $disk -or -not $disk.IsOnline -or -not $layout) { return }
+ if ($method -ne ("UEFI Variable " + $layout.PartitionStyle)) { return }
+ $part = $layout.Partitions | Where-Object { $_.PartitionNumber -eq $usb.BestBootPartNum } | Select-Object -First 1
+ $sectorSize = $disk.LogicalSectorSize
+ if (-not $part -or $sectorSize -le 0 -or $part.Offset -le 0 -or $part.Size -le 0 -or
+     ($part.Offset % $sectorSize) -ne 0 -or ($part.Size % $sectorSize) -ne 0 -or
+     ($usb.BestBootPartOffset -and $usb.BestBootPartOffset -ne $part.Offset) -or
+     ($usb.BestBootPartSize -and $usb.BestBootPartSize -ne $part.Size)) { return }
+
+ $firstLba = [uint64]([decimal]$part.Offset / $sectorSize)
+ $lbaCount = [uint64]([decimal]$part.Size / $sectorSize)
+ if ($layout.PartitionStyle -eq "GPT") {
+  if (-not $part.Guid -or $part.Guid -ne $usb.BestBootPartGuid) { return }
+  return ,(New-GptEfiLoadOption $part.PartitionNumber $firstLba $lbaCount ([guid]$part.Guid) $usb.BestEfiRelPath)
+ }
+ if (-not $usb.BestBootPartOffset -or -not $usb.BestBootPartSize -or
+     -not $layout.DiskSignature -or $part.MbrType -ne $usb.BestBootMbrType -or
+     ($usb.BestBootDiskSignature -and $layout.DiskSignature -ne $usb.BestBootDiskSignature)) { return }
+ return ,(New-MbrEfiLoadOption $part.PartitionNumber $firstLba $lbaCount $layout.DiskSignature $usb.BestEfiRelPath)
+}
+
 function Invoke-UefiVariableUsbBootSetup($usb) {
- if (-not $usb.PSObject.Properties["BestBootPartGuid"] -or -not $usb.BestBootPartGuid -or
-     -not $usb.BestEfiRelPath -or $usb.BestBootFs -notmatch '^(?:FAT|FAT12|FAT16|FAT32)$') { return }
+ if (-not (Get-UefiVariableUsbBootMethod $usb)) { return }
 
  $mutex = $null
  $ownsMutex = $false
@@ -4023,15 +4225,8 @@ function Invoke-UefiVariableUsbBootSetup($usb) {
  try {
   $disk = Get-NativeDiskByNumber $usb.DiskNumber
   $layout = Get-NativeDiskLayout $usb.DiskNumber
-  if (-not $disk -or -not $disk.IsOnline -or -not $layout -or $layout.PartitionStyle -ne "GPT") { return }
-  $part = $layout.Partitions | Where-Object { $_.PartitionNumber -eq $usb.BestBootPartNum -and $_.Guid -eq $usb.BestBootPartGuid } | Select-Object -First 1
-  $sectorSize = $disk.LogicalSectorSize
-  if (-not $part -or $sectorSize -le 0 -or $part.Offset -le 0 -or $part.Size -le 0 -or
-      ($part.Offset % $sectorSize) -ne 0 -or ($part.Size % $sectorSize) -ne 0) { return }
-
-  $firstLba = [uint64]([decimal]$part.Offset / $sectorSize)
-  $lbaCount = [uint64]([decimal]$part.Size / $sectorSize)
-  $option = New-GptEfiLoadOption $part.PartitionNumber $firstLba $lbaCount ([guid]$part.Guid) $usb.BestEfiRelPath
+  $option = New-UsbEfiLoadOptionForLayout $usb $disk $layout
+  if (-not $option) { return }
   Initialize-UefiBootVariables
   Initialize-NativeHelpers
   if (-not $script:NativeHelperType) { throw "Cannot initialize UEFI privilege helper" }
@@ -4064,12 +4259,17 @@ function Resolve-UsbBootDecision($sysInfo, $diag, $usbInfo, [array]$matchedEntri
  if ($bootableUsbs.Count -eq 0 -and $allUsbs.Count -eq 1 -and @($matchedEntries | Where-Object { $_.IsExact }).Count -gt 0) {
   $allUsbs[0].IsBootable = $true
   $allUsbs[0].IsUefiBootable = $true
+  if ($allUsbs[0].PSObject.Properties["BootMediaProfile"]) {
+   $allUsbs[0].BootMediaProfile = "StandardWinPE"
+   $allUsbs[0].BootMediaDetail = "Firmware entry"
+  }
   $bootableUsbs = @($allUsbs[0])
  }
 
  if ($bootableUsbs.Count -eq 1) {
   $isEspPair = ($null -ne $bootableUsbs[0].PSObject.Properties["IsEspPayloadPair"] -and [bool]$bootableUsbs[0].IsEspPayloadPair)
-  if ((-not $bootableUsbs[0].IsMultiBoot) -and (-not $bootableUsbs[0].IsUefiNtfs) -and (-not $isEspPair)) {
+  if ((-not $bootableUsbs[0].IsMultiBoot) -and (-not $bootableUsbs[0].IsUefiNtfs) -and (-not $bootableUsbs[0].IsVentoy) -and
+      $bootableUsbs[0].BootMediaProfile -ne "WindowsToGo" -and (-not $isEspPair)) {
    $exactMatches = @($matchedEntries | Where-Object { $_.IsExact -and (Test-IsConfirmedUefiNvramEntry $_) })
    if ($exactMatches.Count -ge 2) {
     $distinctTargets = New-Object System.Collections.ArrayList
@@ -4082,6 +4282,10 @@ function Resolve-UsbBootDecision($sysInfo, $diag, $usbInfo, [array]$matchedEntri
     }
     if ($distinctTargets.Count -ge 2) {
      $bootableUsbs[0].IsMultiBoot = $true
+     if ($bootableUsbs[0].PSObject.Properties["BootMediaProfile"]) {
+      $bootableUsbs[0].BootMediaProfile = "MultiOsBootManager"
+      $bootableUsbs[0].BootMediaDetail = "Distinct NVRAM entries"
+     }
      $bootableUsbs[0].MultiBootReason = [string]::Format((U "\uB2E8\uC77C USB\uC5D0 \uB9E4\uCE6D\uB41C \uB2E4\uC911 UEFI \uBD80\uD305 \uD56D\uBAA9 \uAC10\uC9C0 ({0}\uAC1C)"), $distinctTargets.Count)
     }
    }
@@ -4150,6 +4354,11 @@ function Resolve-UsbBootDecision($sysInfo, $diag, $usbInfo, [array]$matchedEntri
  # Single non-multiboot bootable USB: Check Rule 4 (Direct boot hard/risky) vs Rule 2 (Immediate Direct Boot)
  # ------------------------------------------------------------------
  $targetUsb = $bootableUsbs[0]
+ $secureBootActive = $diag.SecureBootState -in @("On", "Conflict")
+ if ($secureBootActive -and $targetUsb.BootMediaProfile -eq "LinuxLiveOrGrub" -and $targetUsb.LinuxShimEfiRelPath) {
+  $targetUsb.BestEfiRelPath = $targetUsb.LinuxShimEfiRelPath
+  $targetUsb.SecureBootSignStatus = $targetUsb.LinuxShimSignStatus
+ }
  $hardReasonCode = ""
  $hardReasonMsg = ""
  $fastWarnActive = ($null -ne $diag.PSObject.Properties["FastBootWarn"] -and [bool]$diag.FastBootWarn)
@@ -4157,7 +4366,8 @@ function Resolve-UsbBootDecision($sysInfo, $diag, $usbInfo, [array]$matchedEntri
  $prevBounced = ($null -ne $targetUsb.PSObject.Properties["PreviousDirectBootSkipped"] -and [bool]$targetUsb.PreviousDirectBootSkipped)
  $zeroMbrSig = ($null -ne $targetUsb.PSObject.Properties["HasZeroMbrSignature"] -and [bool]$targetUsb.HasZeroMbrSignature)
  $wmiConfirmedEnabled = ($null -ne $diag.PSObject.Properties["UsbBootState"] -and [string]$diag.UsbBootState -eq "Enabled" -and (-not $fastWarnActive))
- $bootTimeUsbUnenumeratedOnNonWmi = ($fwEnumOk -and [bool]$targetUsb.WasPresentAtOsBoot -and ($matchedEntries.Count -eq 0) -and (-not $wmiConfirmedEnabled))
+ $verifiedVentoyEsp = ($targetUsb.IsVentoy -and $targetUsb.BestEfiRelPath -eq "\EFI\BOOT\BOOTX64.EFI" -and (Test-UefiFatFileSystem $targetUsb.BestBootFs))
+ $bootTimeUsbUnenumeratedOnNonWmi = (-not $verifiedVentoyEsp -and $fwEnumOk -and [bool]$targetUsb.WasPresentAtOsBoot -and ($matchedEntries.Count -eq 0) -and (-not $wmiConfirmedEnabled))
 
  if (-not $diag.BootMode.IsUefi) {
   $hardReasonCode = "LEGACY_OS_MODE"
@@ -4174,14 +4384,26 @@ function Resolve-UsbBootDecision($sysInfo, $diag, $usbInfo, [array]$matchedEntri
  } elseif ($zeroMbrSig -and ($matchedEntries.Count -eq 0)) {
   $hardReasonCode = "MBR_ZERO_SIGNATURE"
   $hardReasonMsg = U "USB \uB514\uC2A4\uD06C\uC758 MBR \uC11C\uBA85(Signature)\uC774 \uBE44\uC5B4 \uC788\uC5B4 UEFI \uC9C1\uC811 \uBD80\uD305 \uACBD\uB85C\uB97C \uC0DD\uC131\uD560 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4."
- } elseif (-not $targetUsb.IsUefiBootable -and ($matchedEntries.Count -eq 0)) {
+ } elseif ($targetUsb.BootMediaProfile -eq "LegacyMbrOnly" -or (-not $targetUsb.IsUefiBootable -and $matchedEntries.Count -eq 0)) {
   $hardReasonCode = "LEGACY_ONLY_USB"
   $hardReasonMsg = U "\uC5F0\uACB0\uB41C USB\uAC00 UEFI \uBD80\uD2B8\uB85C\uB354 \uC5C6\uB294 Legacy(MBR) \uC804\uC6A9 \uB514\uC2A4\uD06C\uC785\uB2C8\uB2E4."
- } elseif ($diag.SecureBootState -in @("On","Conflict")) {
-  $tpCaBlocked = ($null -ne $diag.PSObject.Properties["ThirdPartyUefiCaDisabled"] -and [bool]$diag.ThirdPartyUefiCaDisabled)
-  if ($targetUsb.IsVentoy) {
-   $hardReasonCode = "SECUREBOOT_VENTOY"
-   $hardReasonMsg = U "\uBCF4\uC548 \uBD80\uD305(Secure Boot)\uC774 \uCF1C\uC838 \uC788\uC5B4 Ventoy \uBD80\uD305\uC774 \uCC28\uB2E8\uB420 \uC218 \uC788\uC2B5\uB2C8\uB2E4."
+ } elseif ($secureBootActive) {
+  $tpCaBlocked = [bool]$diag.ThirdPartyUefiCaDisabled
+  if ($targetUsb.IsVentoy -and $targetUsb.SecureBootSignStatus -ne "SignedUefiCa") {
+   $hardReasonCode = if ($targetUsb.SecureBootSignStatus -eq "Unsigned") { "SECUREBOOT_VENTOY_UNSIGNED" } else { "SECUREBOOT_VENTOY_SIGNATURE_UNVERIFIED" }
+   $hardReasonMsg = U "VTOYEFI BOOTX64.EFI\uC758 Microsoft UEFI CA \uC11C\uBA85\uC744 \uD655\uC778\uD574 \uC8FC\uC138\uC694."
+  } elseif ($targetUsb.IsVentoy -and -not $targetUsb.VentoySecureBootMarkers) {
+   $hardReasonCode = "SECUREBOOT_VENTOY_MOK_FILES_MISSING"
+   $hardReasonMsg = U "VTOYEFI\uC5D0\uC11C Ventoy MOK \uD0A4 \uBC0F MokManager\uB97C \uD655\uC778\uD560 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4."
+  } elseif ($targetUsb.BootMediaProfile -eq "LinuxLiveOrGrub" -and $targetUsb.SecureBootSignStatus -ne "SignedUefiCa") {
+   $hardReasonCode = "SECUREBOOT_LINUX_SHIM_UNVERIFIED"
+   $hardReasonMsg = U "Linux shim\uC758 Microsoft UEFI CA \uC11C\uBA85\uC744 \uD655\uC778\uD574 \uC8FC\uC138\uC694."
+  } elseif ($targetUsb.BootMediaProfile -eq "WindowsToGo" -and $targetUsb.SecureBootSignStatus -ne "SignedWindowsPca") {
+   $hardReasonCode = "SECUREBOOT_WINDOWS_TO_GO_SIGNATURE_UNVERIFIED"
+   $hardReasonMsg = U "Windows To Go bootmgfw.efi\uC758 Microsoft Windows \uC11C\uBA85\uC744 \uD655\uC778\uD574 \uC8FC\uC138\uC694."
+  } elseif ($targetUsb.IsUefiNtfs -and $targetUsb.SecureBootSignStatus -eq "Unknown") {
+   $hardReasonCode = "SECUREBOOT_UEFI_NTFS_SIGNATURE_UNVERIFIED"
+   $hardReasonMsg = U "Rufus UEFI:NTFS shim\uACFC \uD30C\uC77C \uC2DC\uC2A4\uD15C \uB4DC\uB77C\uC774\uBC84\uC758 \uC11C\uBA85\uC744 \uD655\uC778\uD574 \uC8FC\uC138\uC694."
   } elseif ($targetUsb.SecureBootSignStatus -eq "Unsigned") {
    $hardReasonCode = if ($targetUsb.IsUefiNtfs) { "SECUREBOOT_UEFI_NTFS" } else { "SECUREBOOT_UNSIGNED_EFI" }
    $hardReasonMsg = if ($targetUsb.IsUefiNtfs) {
@@ -4229,12 +4451,15 @@ function Resolve-UsbBootDecision($sysInfo, $diag, $usbInfo, [array]$matchedEntri
  # ------------------------------------------------------------------
  # RULE 2: Exactly 1 bootable single-boot USB & Direct Boot feasible -> Immediate silent Direct Boot
  # ------------------------------------------------------------------
+ $bootPlan = Get-DirectUsbBootPlan $sysInfo $targetUsb $matchedEntries
  return [PSCustomObject]@{
   Rule = 2
   Action = "DIRECT_USB_BOOT"
   TargetUsb = $targetUsb
   MatchedNvram = @($matchedEntries)
   CanBootMenu = [bool]$diag.CanBootMenu
+  DirectBootPath = $bootPlan.Method
+  DirectBootFallbacks = $bootPlan.FallbackMethods
   ReasonCode = "READY_SINGLE_USB"
   Title = ""
   Detail = ""
@@ -4330,7 +4555,18 @@ function Select-PreferredNativeNvramEntry($targetUsb, [array]$matchedEntries, $s
  } else { "" }
  $bestPNum = if ($targetUsb -and $targetUsb.PSObject.Properties["BestBootPartNum"]) { [int]$targetUsb.BestBootPartNum } else { 0 }
  $strictFatOem = ($sysInfo -and $sysInfo.HintVendor -in @("HP", "Dell", "Lenovo", "LG", "Surface"))
- $requirePreferredPart = ($strictFatOem -and $targetUsb.CanDirectEfiBoot)
+ $strictPath = ($targetUsb.IsVentoy -or $targetUsb.BootMediaProfile -eq "WindowsToGo" -or
+  ($targetUsb.LinuxShimEfiRelPath -and $targetUsb.BestEfiRelPath -eq $targetUsb.LinuxShimEfiRelPath))
+ if ($strictPath) {
+  $expectedPath = if ($targetUsb.IsVentoy) { "\EFI\BOOT\BOOTX64.EFI" } else { $targetUsb.BestEfiRelPath }
+  $matchedEntries = @($matchedEntries | Where-Object {
+   if (-not $_.IsExact -or ($_.Path -and $_.Path -ne $expectedPath)) { return $false }
+   if ($_.Device) { return ($bestPartRe -and $_.Device -match $bestPartRe -and $_.Path -eq $expectedPath) }
+   return ($targetUsb.IsVentoy -and $_.MatchTier -eq 2 -and $bestPNum -gt 0 -and
+    [string]$_.Description -match ("(?i)(?:Partition|Part)\s*" + $bestPNum + "\b"))
+  })
+ }
+ $requirePreferredPart = ($strictPath -or ($strictFatOem -and $targetUsb.CanDirectEfiBoot))
 
  # 1) Tier 1 match pointing explicitly to the highest-scored boot partition
  if ($bestPartRe) {
@@ -4368,18 +4604,36 @@ function Select-PreferredNativeNvramEntry($targetUsb, [array]$matchedEntries, $s
  return $null
 }
 
-function Invoke-OneClickDirectUsbBoot($sysInfo, $decision, [switch]$Reboot) {
- if (-not $decision.TargetUsb -or ($decision.Rule -and $decision.Rule -ne 2)) {
-  return [PSCustomObject]@{ Success = $false; Registered = $false; Method = ""; UnsafeToReboot = $false; Error = "DIRECT_USB_BOOT_REQUIRED"; RebootResult = $null }
- }
- $targetUsb = $decision.TargetUsb
- $matched = @($decision.MatchedNvram)
+function Get-DirectUsbBootPlan($sysInfo, $targetUsb, [array]$matched) {
  $preferredNative = Select-PreferredNativeNvramEntry $targetUsb $matched $sysInfo
  $otherMatches = @($matched | Where-Object {
   $_.IsExact -and (-not $preferredNative -or $_.Identifier -ne $preferredNative.Identifier) -and
   (Select-PreferredNativeNvramEntry $targetUsb @($_) $sysInfo)
  })
 
+ $variableMethod = Get-UefiVariableUsbBootMethod $targetUsb
+ $methods = @(
+  if ($preferredNative) { "Native NVRAM" }
+  if ($targetUsb.CanDirectEfiBoot) { "BCD" }
+  if ($otherMatches.Count -gt 0 -and -not $preferredNative) { "Native NVRAM" }
+  if ($variableMethod) { $variableMethod }
+ )
+ return [PSCustomObject]@{
+  PreferredNative = $preferredNative
+  OtherNative = $otherMatches
+  Method = if ($methods.Count) { $methods[0] } else { "" }
+  FallbackMethods = @($methods | Select-Object -Skip 1)
+  VariableMethod = $variableMethod
+ }
+}
+
+function Invoke-OneClickDirectUsbBoot($sysInfo, $decision, [switch]$Reboot) {
+ if (-not $decision.TargetUsb -or ($decision.Rule -and $decision.Rule -ne 2)) {
+  return [PSCustomObject]@{ Success = $false; Registered = $false; Method = ""; UnsafeToReboot = $false; Error = "DIRECT_USB_BOOT_REQUIRED"; RebootResult = $null }
+ }
+ $targetUsb = $decision.TargetUsb
+ $bootPlan = Get-DirectUsbBootPlan $sysInfo $targetUsb @($decision.MatchedNvram)
+ $preferredNative = $bootPlan.PreferredNative
  $allowNonFatFb = (-not ($sysInfo -and $sysInfo.HintVendor -in @("HP", "Dell", "Lenovo", "LG", "Surface")))
 
  $registeredOk = $false
@@ -4412,7 +4666,7 @@ function Invoke-OneClickDirectUsbBoot($sysInfo, $decision, [switch]$Reboot) {
  }
 
  # 3) Reuse verified firmware entries with BCDEdit alone if creation failed.
- foreach ($candidate in $otherMatches) {
+ foreach ($candidate in $bootPlan.OtherNative) {
   if ($registeredOk -or $unsafeToReboot) { break }
   $seqCheck2 = Set-VerifiedBootSequence $candidate.Identifier
   $registeredOk = $seqCheck2.Success
@@ -4421,12 +4675,12 @@ function Invoke-OneClickDirectUsbBoot($sysInfo, $decision, [switch]$Reboot) {
   if (-not $lastBcdErr -or $unsafeToReboot) { $lastBcdErr = $seqCheck2.Error }
  }
 
- # 4) Only a USB with a verified GPT/FAT EFI target can use raw firmware variables.
+ # 4) Raw UEFI variables require a verified GPT or MBR FAT partition.
  if (-not $registeredOk -and -not $unsafeToReboot -and $targetUsb.CanDirectEfiBoot) {
   $uefiResult = Invoke-UefiVariableUsbBootSetup $targetUsb
   if ($uefiResult) {
    $registeredOk = $uefiResult.Success
-   if ($registeredOk) { $method = "UEFI Variable GPT" }
+   if ($registeredOk) { $method = $bootPlan.VariableMethod }
    $unsafeToReboot = $uefiResult.UnsafeToReboot
    if ($uefiResult.Error) { $lastBcdErr = ($lastBcdErr + "; " + $uefiResult.Error).TrimStart(';', ' ') }
   }
@@ -4448,7 +4702,7 @@ function Invoke-OneClickDirectUsbBoot($sysInfo, $decision, [switch]$Reboot) {
 
 $script:ToolVersion = "1.1.0"
 $script:BuildDate = "2026-12-02"
-$script:BuildCommit = "583054e"
+$script:BuildCommit = "cc5e1c1"
 
 function Parse-CliOptions([array]$rawArgs) {
  $opts = [PSCustomObject]@{
@@ -4630,24 +4884,25 @@ function Invoke-BootMenuRebootWithNotice($sysInfo, $decision, $opts) {
 }
 
 # Execute Rule 2 with Advanced Boot and BIOS Setup available as fallbacks.
+function Get-CliUsbProfileLabel($usb) {
+ if (-not $usb.BootMediaProfile) { return "-" }
+ if ($usb.BootMediaDetail) { return ($usb.BootMediaProfile + "/" + $usb.BootMediaDetail) }
+ return $usb.BootMediaProfile
+}
+
 function Invoke-DirectBootSilentOrFallback($sysInfo, $decision, $opts) {
  if ($opts.DryRun) {
   $targetUsb = $decision.TargetUsb
-  $matched = @($decision.MatchedNvram)
-  $preferredNative = Select-PreferredNativeNvramEntry $targetUsb $matched $sysInfo
-  $otherMatches = @($matched | Where-Object {
-   $_.IsExact -and (-not $preferredNative -or $_.Identifier -ne $preferredNative.Identifier) -and
-   (Select-PreferredNativeNvramEntry $targetUsb @($_) $sysInfo)
-  })
-  $method = if ($preferredNative) {
-   "NATIVE_NVRAM_BOOTSEQUENCE (" + $preferredNative.Identifier + " : " + $preferredNative.Description + ")"
-  } elseif ($targetUsb.CanDirectEfiBoot) {
-   if ($targetUsb.BestEfiRelPath) { "DIRECT_EFI_REGISTER (" + $targetUsb.BestBootPartDisplay + $targetUsb.BestEfiRelPath + ")" }
-   else { "DIRECT_EFI_PROBE (" + $targetUsb.BestBootPartDisplay + ")" }
-  } elseif ($otherMatches.Count -gt 0) {
-   "FALLBACK_NVRAM_BOOTSEQUENCE (" + $otherMatches[0].Identifier + ")"
-  } else { "UNKNOWN" }
-  Write-Host ("[DRY-RUN] Rule=2 Action=DIRECT_USB_BOOT | Target=Disk $($targetUsb.DiskNumber) ($($targetUsb.DisplayLabel)) | Method=$method | Command: shutdown.exe /r /f /t 0") -ForegroundColor Green
+  $plan = Get-DirectUsbBootPlan $sysInfo $targetUsb @($decision.MatchedNvram)
+  $method = if ($plan.PreferredNative) {
+   "NATIVE_NVRAM_BOOTSEQUENCE (" + $plan.PreferredNative.Identifier + " : " + $plan.PreferredNative.Description + ")"
+  } elseif ($targetUsb.BestEfiRelPath) {
+   "DIRECT_EFI_REGISTER (" + $targetUsb.BestBootPartDisplay + $targetUsb.BestEfiRelPath + ")"
+  } else {
+   "DIRECT_EFI_PROBE (" + $targetUsb.BestBootPartDisplay + ")"
+  }
+  $paths = (@($plan.Method) + @($plan.FallbackMethods) | Where-Object { $_ }) -join " -> "
+  Write-Host ("[DRY-RUN] Rule=2 Action=DIRECT_USB_BOOT | Target=Disk $($targetUsb.DiskNumber) ($($targetUsb.DisplayLabel)) | Profile=$(Get-CliUsbProfileLabel $targetUsb) | Path=$paths | Method=$method | Command: shutdown.exe /r /f /t 0") -ForegroundColor Green
   return 0
  }
 
@@ -4711,10 +4966,14 @@ function Show-CliStatus($snap) {
     "AfterBoot" { U "\uBD80\uD305 \uD6C4 \uC5F0\uACB0" }
     default { U "\uD655\uC778 \uBD88\uAC00" }
    }
-   Write-Host ("USB Disk " + $u.DiskNumber + "  : " + $u.DisplayLabel + " [" + $u.SizeGB + "] | Bootable=" + $u.IsBootable + " | UEFI=" + $u.IsUefiBootable + " | MultiBoot=" + $u.IsMultiBoot + " | Arrival=" + $arrivalLabel + " | Parts=" + $u.Partitions)
+   Write-Host ("USB Disk " + $u.DiskNumber + "  : " + $u.DisplayLabel + " [" + $u.SizeGB + "] | Bootable=" + $u.IsBootable + " | UEFI=" + $u.IsUefiBootable + " | Profile=" + (Get-CliUsbProfileLabel $u) + " | MultiBoot=" + $u.IsMultiBoot + " | Arrival=" + $arrivalLabel + " | Parts=" + $u.Partitions)
   }
  }
  Write-Host ("Decision    : Rule " + $dec.Rule + " -> " + $dec.Action + " (" + $dec.ReasonCode + ")") -ForegroundColor Green
+ if ($dec.DirectBootPath) {
+  $paths = (@($dec.DirectBootPath) + @($dec.DirectBootFallbacks)) -join " -> "
+  Write-Host ("Direct Path : " + $paths)
+ }
  if ($dec.Title) { Write-Host ("Message     : " + $dec.Title + $(if ($dec.Detail) { " / " + $dec.Detail } else { "" })) }
 }
 
@@ -4766,6 +5025,11 @@ function Start-OneClickUsbMain {
   }
 
   $dec = $snap.Decision
+  if ($opts.DryRun -and $dec.Rule -ne 2) {
+   foreach ($usb in $dec.BootDisks) {
+    Write-Host ("[DRY-RUN] Disk $($usb.DiskNumber) | Profile=$(Get-CliUsbProfileLabel $usb)")
+   }
+  }
   switch ($dec.Rule) {
    1 {
     Write-Host ((U "[\uACBD\uACE0]") + " " + $dec.Title) -ForegroundColor Red
