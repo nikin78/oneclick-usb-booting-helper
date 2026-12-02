@@ -84,10 +84,12 @@ if ($nativeStorageReady) {
 
     [BitConverter]::GetBytes([int]0).CopyTo($layoutBytes, 0)
     [BitConverter]::GetBytes([int]0).CopyTo($layoutBytes, 48)
+    [BitConverter]::GetBytes([uint32]305419896).CopyTo($layoutBytes, 8)
     $layoutBytes[80] = 239
     $layoutBytes[81] = 1
     $decodedLayout = [OneClickStorage.Native]::DecodeLayout($layoutBytes)
     Assert-Eq $decodedLayout.PartitionStyle "MBR" "IOCTL layout decodes MBR"
+    Assert-Eq $decodedLayout.DiskSignature 305419896 "IOCTL layout decodes all four MBR signature bytes"
     Assert-Eq $decodedLayout.Partitions[0].MbrType 239 "IOCTL layout keeps the MBR EFI partition type"
     Assert-Eq $decodedLayout.Partitions[0].IsActive $true "IOCTL layout keeps the MBR active flag"
 }
@@ -904,6 +906,14 @@ try {
         Assert-Eq ([BitConverter]::ToString($option, $hd + 40, 4)) "02-02-04-04" "EFI GPT format and File Path node type"
         Assert-Eq ([Text.Encoding]::Unicode.GetString($option, $file + 4, $fileLength - 4)) ($efiPath + [char]0) "EFI file path is null-terminated UTF-16LE"
         Assert-Eq ([BitConverter]::ToString($option, $file + $fileLength, 4)) "7F-FF-04-00" "EFI device path terminates with End Entire"
+        $mbrOption = New-MbrEfiLoadOption 2 60061696 65536 305419896 $efiPath
+        $expectedMbrNode = "04-01-2A-00-02-00-00-00-00-78-94-03-00-00-00-00-00-00-01-00-00-00-00-00-78-56-34-12-00-00-00-00-00-00-00-00-00-00-00-00-01-01"
+        Assert-Eq ([BitConverter]::ToString($mbrOption, $hd, 42)) $expectedMbrNode "MBR HD node matches the EFI byte layout"
+        Assert-Eq ([BitConverter]::ToString($mbrOption, 0, $hd)) ([BitConverter]::ToString($option, 0, $hd)) "GPT and MBR have identical EFI load option headers"
+        Assert-Eq ([BitConverter]::ToString($mbrOption, $file)) ([BitConverter]::ToString($option, $file)) "GPT and MBR have identical UTF-16 file and end nodes"
+        $zeroSignatureRejected = $false
+        try { $null = New-MbrEfiLoadOption 2 16 32 0 $efiPath } catch { $zeroSignatureRejected = $true }
+        Assert-True $zeroSignatureRejected "Raw MBR EFI load option rejects the zero disk signature"
         $invalidPathRejected = $false
         try { $null = New-GptEfiLoadOption 3 16 32 $partGuid "\EFI\..\BOOTX64.EFI" } catch { $invalidPathRejected = $true }
         Assert-True $invalidPathRejected "Raw registration rejects a path traversing outside EFI"
@@ -1193,6 +1203,244 @@ try {
         Assert-True ($matrixState.CreateCount -gt 0) "Custom UEFI creation failure is exercised"
         Assert-Eq $matrixState.Unexpected.Count 0 "No matrix case runs a WMI-backed storage query, mount or native write"
     }
+
+    Write-Host "=== Boot media profiles and Ventoy regression ===" -ForegroundColor Cyan
+    & {
+        function New-TestBootRoot([string]$name, [string[]]$files) {
+            $root = Join-Path $tmpRoot $name
+            foreach ($relativePath in $files) {
+                $fullPath = Join-Path $root $relativePath
+                [void][IO.Directory]::CreateDirectory((Split-Path -Parent $fullPath))
+                [IO.File]::WriteAllText($fullPath, "test fixture")
+            }
+            return $root
+        }
+
+        $efi = "\EFI\BOOT\BOOTX64.EFI"
+        $mbrSignature = [uint32]305419896
+        $ventoyData = New-TestBootRoot "ventoy-data" @("ventoy\ventoy.json", "Win11.iso", "WinPE.iso")
+        $ventoyEsp = New-TestBootRoot "ventoy-efi" @("EFI\BOOT\BOOTX64.EFI", "EFI\BOOT\mmx64.efi", "ENROLL_THIS_KEY_IN_MOKMANAGER.cer")
+        $linuxRoot = New-TestBootRoot "linux-live" @("live\vmlinuz", "EFI\BOOT\BOOTX64.EFI", "EFI\BOOT\shimx64.efi", "EFI\BOOT\grubx64.efi")
+        $windowsEsp = New-TestBootRoot "windows-to-go-esp" @("EFI\BOOT\BOOTX64.EFI", "EFI\Microsoft\Boot\bootmgfw.efi")
+        $windowsRoot = New-TestBootRoot "windows-to-go" @("Windows\System32\winload.efi")
+        $signing = @{ Ventoy = "Signed"; RufusDriver = "Signed"; OfflineChecks = 0 }
+        function Test-MicrosoftUefiCaSignature([string]$efiFilePath) {
+            $signing.OfflineChecks++
+            return ($signing.Ventoy -eq "RootUntrusted" -and $efiFilePath -eq ($ventoyEsp + $efi))
+        }
+        function Get-AuthenticodeSignature {
+            [Diagnostics.CodeAnalysis.SuppressMessageAttribute("PSAvoidOverwritingBuiltInCmdlets", "", Justification = "Scoped fixture for EFI Authenticode results")]
+            param([string]$LiteralPath)
+
+            if (($LiteralPath.StartsWith($ventoyEsp) -and $signing.Ventoy -eq "Unsigned") -or
+                ($LiteralPath -like "*\EFI\Rufus\*" -and $signing.RufusDriver -eq "Unsigned")) {
+                return [PSCustomObject]@{ Status = "NotSigned"; SignerCertificate = $null }
+            }
+            if ($LiteralPath -like "*\bootmgfw.efi") {
+                return [PSCustomObject]@{
+                    Status = "Valid"; SignerCertificate = @{ Issuer = "CN=Microsoft Windows Production PCA 2011"; Subject = "CN=Microsoft Windows" }
+                }
+            }
+            if ($LiteralPath.StartsWith($ventoyEsp) -and $signing.Ventoy -in @("RootUntrusted", "BadDigest")) {
+                $resultStatus = if ($signing.Ventoy -eq "RootUntrusted") { "UnknownError" } else { "HashMismatch" }
+                return [PSCustomObject]@{
+                    Status = $resultStatus
+                    SignerCertificate = @{ Issuer = "CN=Microsoft Corporation UEFI CA 2011"; Subject = "CN=Microsoft Windows UEFI Driver Publisher" }
+                }
+            }
+            if ($LiteralPath.StartsWith($ventoyEsp) -or $LiteralPath -like "*\shimx64.efi" -or $LiteralPath -like "*\rufus_*") {
+                return [PSCustomObject]@{
+                    Status = "Valid"; SignerCertificate = @{ Issuer = "CN=Microsoft Corporation UEFI CA 2011, O=Microsoft Corporation"; Subject = "CN=Microsoft Windows UEFI Driver Publisher" }
+                }
+            }
+            return [PSCustomObject]@{ Status = "NotSigned"; SignerCertificate = $null }
+        }
+
+        $mbrData = [PSCustomObject]@{
+            PartitionNumber = 1; DriveLetter = "V"; Size = 28GB; Offset = 1MB; MbrType = 7; GptType = ""
+            AccessPaths = @(); Guid = ""; MockFileSystem = "exFAT"; MockLabel = "Ventoy"; MockProbeRoot = $ventoyData
+        }
+        $mbrEsp = [PSCustomObject]@{
+            PartitionNumber = 2; DriveLetter = ""; Size = 32MB; Offset = 28GB; MbrType = 239; GptType = ""
+            DiskSignature = $mbrSignature; AccessPaths = @(); Guid = ""; MockFileSystem = "FAT16"
+            MockLabel = "VTOYEFI"; MockNtDevice = "partition=\Device\HarddiskVolume97"; MockProbeRoot = $ventoyEsp
+        }
+        $ventoyDisk = [PSCustomObject]@{
+            Number = 97; FriendlyName = "Ventoy Test USB"; Size = 32GB; PartitionStyle = "MBR"; IsReadOnly = $false
+            MockPartitions = @($mbrData, $mbrEsp)
+        }
+        $ventoyInfo = Get-PhysicalUsbInfo @($ventoyDisk) @() $false
+        $ventoyUsb = $ventoyInfo.PhysicalUsbList[0]
+        $nvram = @(
+            [PSCustomObject]@{ Identifier = "{44444444-1111-1111-1111-111111111111}"; Device = "partition=V:"; Path = "\EFI\BOOT\BOOTX64.EFI"; Description = "Ventoy Partition 1"; MatchTier = 1; IsExact = $true }
+            [PSCustomObject]@{ Identifier = "{55555555-1111-1111-1111-111111111111}"; Device = "partition=\Device\HarddiskVolume97"; Path = $efi; Description = "Ventoy Partition 2"; MatchTier = 1; IsExact = $true }
+        )
+        Assert-Eq $ventoyUsb.BootMediaDetail "MBR" "Ventoy detail identifies its MBR layout"
+        Assert-Eq $ventoyUsb.BestBootFs "FAT16" "Hidden VTOYEFI uses FAT16 as the selected boot filesystem"
+        Assert-Eq $ventoyUsb.BestBootPartNum 2 "Ventoy selects the hidden EFI partition"
+        Assert-True (-not $ventoyUsb.IsMultiBoot) "Ventoy ISO menus describe one firmware entry point"
+        Assert-True $ventoyUsb.VentoySecureBootMarkers "Ventoy MOK certificate and manager are found on VTOYEFI"
+        Assert-Eq $ventoyUsb.SecureBootSignStatus "SignedUefiCa" "VTOYEFI loader is checked through Authenticode"
+        $ventoyNative = Resolve-UsbBootDecision $mockSysHp $diagCleanUefi $ventoyInfo $nvram 1
+        Assert-Eq $ventoyNative.Action "DIRECT_USB_BOOT" "A single Ventoy disk with multiple NVRAM entries stays on Rule 2"
+        Assert-Eq $ventoyNative.DirectBootPath "Native NVRAM" "The exact VTOYEFI native entry wins"
+        Assert-Eq (Select-PreferredNativeNvramEntry $ventoyUsb $nvram $mockSysHp).Identifier $nvram[1].Identifier "Ventoy never selects a native entry pointing at its data volume"
+        Assert-Eq ($ventoyNative.DirectBootFallbacks -join "|") "BCD|UEFI Variable MBR" "Ventoy reports BCD and MBR BootNext as fallbacks"
+
+        $secureDiag = [PSCustomObject]@{
+            BootMode = $diagCleanUefi.BootMode; SecureBootState = "On"; ThirdPartyUefiCaDisabled = $false
+            IsConfirmedBlocked = $false; CanBootMenu = $true
+        }
+        $signedVentoy = Resolve-UsbBootDecision $mockSysHp $secureDiag $ventoyInfo @() 1
+        Assert-Eq $signedVentoy.Rule 2 "Ventoy signed shim with an allowed third-party CA uses Rule 2"
+        $ventoyUsb.VentoySecureBootMarkers = $false
+        Assert-Eq (Resolve-UsbBootDecision $mockSysHp $secureDiag $ventoyInfo @() 1).ReasonCode "SECUREBOOT_VENTOY_MOK_FILES_MISSING" "Missing Ventoy MOK files are identified separately"
+        $ventoyUsb.VentoySecureBootMarkers = $true
+        $secureDiag.ThirdPartyUefiCaDisabled = $true
+        $blockedVentoy = Resolve-UsbBootDecision $mockSysHp $secureDiag $ventoyInfo @() 1
+        Assert-Eq $blockedVentoy.Rule 4 "Secure Boot with third-party CA disabled uses Rule 4"
+        Assert-Eq $blockedVentoy.ReasonCode "SECUREBOOT_3RDPARTY_CA_OFF" "Ventoy reports the disabled CA policy"
+        $secureDiag.ThirdPartyUefiCaDisabled = $false
+        $signing.Ventoy = "Unsigned"
+        $unsignedVentoyInfo = Get-PhysicalUsbInfo @($ventoyDisk) @() $false
+        $unsignedVentoy = Resolve-UsbBootDecision $mockSysHp $secureDiag $unsignedVentoyInfo @() 1
+        Assert-Eq $unsignedVentoy.Rule 4 "Unsigned Ventoy uses Rule 4 under Secure Boot"
+        Assert-Eq $unsignedVentoy.ReasonCode "SECUREBOOT_VENTOY_UNSIGNED" "Ventoy reports the unsigned loader"
+        $signing.Ventoy = "RootUntrusted"
+        $offlineVentoy = Get-PhysicalUsbInfo @($ventoyDisk) @() $false
+        Assert-Eq (Resolve-UsbBootDecision $mockSysHp $secureDiag $offlineVentoy @() 1).Rule 2 "An independently verified UEFI CA signature works without the Windows trust root"
+        Assert-Eq $signing.OfflineChecks 1 "Only the errored VTOYEFI boot loader needs offline verification"
+        $signing.Ventoy = "BadDigest"
+        Assert-Eq (Get-EfiSecureBootSignStatus ($ventoyEsp + $efi)) "Unsigned" "An EFI hash mismatch stays blocked even when the issuer name is Microsoft"
+        Assert-Eq $signing.OfflineChecks 1 "A modified EFI binary never reaches the trust-root fallback"
+        $signing.Ventoy = "Signed"
+
+        $nativeDisk = @{ IsOnline = $true; LogicalSectorSize = 4096 }
+        $mbrLayout = @{
+            PartitionStyle = "MBR"; DiskSignature = $mbrSignature
+            Partitions = @([PSCustomObject]@{ PartitionNumber = 2; Offset = 28GB; Size = 32MB; MbrType = 239 })
+        }
+        $mbrBootOption = New-UsbEfiLoadOptionForLayout $ventoyUsb $nativeDisk $mbrLayout
+        $expectedOption = New-MbrEfiLoadOption 2 7340032 8192 $mbrSignature $efi
+        Assert-Eq ([BitConverter]::ToString($mbrBootOption)) ([BitConverter]::ToString($expectedOption)) "MBR fallback uses the verified FAT16 geometry and native sector size"
+        $mbrLayout.DiskSignature = 0
+        Assert-True ($null -eq (New-UsbEfiLoadOptionForLayout $ventoyUsb $nativeDisk $mbrLayout)) "MBR registration rejects a zero signature read from disk"
+        $mbrLayout.DiskSignature = $mbrSignature + 1
+        Assert-True ($null -eq (New-UsbEfiLoadOptionForLayout $ventoyUsb $nativeDisk $mbrLayout)) "MBR registration rejects a changed disk signature"
+
+        $gptEsp = $mbrEsp.PSObject.Copy()
+        $gptEsp.MbrType = $null
+        $gptEsp.GptType = $script:GptEfiGuid
+        $gptEsp.Guid = "{d7ac781b-674b-4b9b-817c-e961c4079340}"
+        $gptEsp.MockLabel = ""
+        $gptEsp.MockFileSystem = "FAT32"
+        $gptVentoy = $ventoyDisk.PSObject.Copy()
+        $gptVentoy.PartitionStyle = "GPT"
+        $gptVentoy.MockPartitions = @($mbrData, $gptEsp)
+        $gptVentoyInfo = Get-PhysicalUsbInfo @($gptVentoy) @() $false
+        $gptVentoyDecision = Resolve-UsbBootDecision $mockSysHp $diagCleanUefi $gptVentoyInfo @() 1
+        Assert-Eq $gptVentoyDecision.TargetUsb.BootMediaDetail "GPT" "Ventoy detects the 32 MiB GPT EFI partition with sibling data evidence"
+        Assert-Eq ($gptVentoyDecision.DirectBootFallbacks -join "|") "UEFI Variable GPT" "GPT Ventoy reports the GPT variable fallback"
+
+        $linuxPartition = [PSCustomObject]@{
+            PartitionNumber = 1; DriveLetter = "L"; Size = 1GB; MbrType = $null; GptType = $script:GptEfiGuid
+            AccessPaths = @(); Guid = ""; MockFileSystem = "FAT32"; MockLabel = "Linux"; MockProbeRoot = $linuxRoot
+        }
+        $linuxDisk = [PSCustomObject]@{
+            Number = 98; FriendlyName = "Linux Test USB"; Size = 1GB; PartitionStyle = "GPT"; IsReadOnly = $false
+            MockPartitions = @($linuxPartition)
+        }
+        $linuxInfo = Get-PhysicalUsbInfo @($linuxDisk) @() $false
+        $linuxDecision = Resolve-UsbBootDecision $mockSysHp $secureDiag $linuxInfo @() 1
+        Assert-Eq $linuxDecision.TargetUsb.BestEfiRelPath "\EFI\BOOT\shimx64.efi" "Linux Secure Boot selects the signed shim over the standard EFI entry"
+        $secureDiag.ThirdPartyUefiCaDisabled = $true
+        Assert-Eq (Resolve-UsbBootDecision $mockSysHp $secureDiag $linuxInfo @() 1).Rule 4 "Linux shim respects third-party CA policy"
+        $secureDiag.ThirdPartyUefiCaDisabled = $false
+
+        $windowsPartition = $linuxPartition.PSObject.Copy()
+        $windowsPartition.MockProbeRoot = $windowsEsp
+        $windowsPayload = $mbrData.PSObject.Copy()
+        $windowsPayload.PartitionNumber = 2
+        $windowsPayload.MockLabel = "Windows"
+        $windowsPayload.MockFileSystem = "NTFS"
+        $windowsPayload.MockProbeRoot = $windowsRoot
+        $windowsPayload.MbrType = $null
+        $windowsDisk = $linuxDisk.PSObject.Copy()
+        $windowsDisk.MockPartitions = @($windowsPartition, $windowsPayload)
+        $windowsInfo = Get-PhysicalUsbInfo @($windowsDisk) @() $false
+        $windowsDecision = Resolve-UsbBootDecision $mockSysHp $secureDiag $windowsInfo @() 1
+        Assert-Eq $windowsDecision.TargetUsb.SecureBootSignStatus "SignedWindowsPca" "Windows To Go uses the signed Microsoft boot manager"
+        Assert-Eq $windowsDecision.Rule 2 "Windows To Go signed with Windows PCA directly boots under Secure Boot"
+
+        $ventoyWithIndependentOs = $ventoyDisk.PSObject.Copy()
+        $separateLinuxPartition = $linuxPartition.PSObject.Copy()
+        $separateLinuxPartition.PartitionNumber = 3
+        $ventoyWithIndependentOs.MockPartitions = @($mbrData, $mbrEsp, $separateLinuxPartition)
+        $multiOsInfo = Get-PhysicalUsbInfo @($ventoyWithIndependentOs) @() $false
+        Assert-Eq (Resolve-UsbBootDecision $mockSysHp $diagCleanUefi $multiOsInfo $nvram 1).ReasonCode "SINGLE_USB_MULTIBOOT" "Ventoy with an independent EFI loader uses the boot menu"
+
+        $rufusSignedInfo = Get-PhysicalUsbInfo @($mockRufusUsb) @() $false
+        Assert-Eq $rufusSignedInfo.PhysicalUsbList[0].SecureBootSignStatus "SignedUefiCa" "Rufus checks both signed FAT shim and NTFS driver"
+        $signing.RufusDriver = "Unsigned"
+        $rufusUnsignedDriver = Get-PhysicalUsbInfo @($mockRufusUsb) @() $false
+        Assert-Eq (Resolve-UsbBootDecision $mockSysHp $secureDiag $rufusUnsignedDriver @() 1).ReasonCode "SECUREBOOT_UEFI_NTFS" "Unsigned Rufus NTFS driver blocks the signed shim under Secure Boot"
+        $signing.RufusDriver = "Signed"
+
+        $profiles = @(
+            @{ Info = $ventoyInfo; Profile = "Ventoy"; Rule = 2 }
+            @{ Info = Get-PhysicalUsbInfo @($mockPhoenixUsb) @() $false; Profile = "StandardWinPE"; Rule = 2 }
+            @{ Info = Get-PhysicalUsbInfo @($mockRufusUsb) @() $false; Profile = "RufusUefiNtfs"; Rule = 2 }
+            @{ Info = $linuxInfo; Profile = "LinuxLiveOrGrub"; Rule = 2 }
+            @{ Info = $windowsInfo; Profile = "WindowsToGo"; Rule = 2 }
+            @{ Info = $multiOsInfo; Profile = "MultiOsBootManager"; Rule = 3 }
+            @{ Info = Get-PhysicalUsbInfo @($mockLegacyUsb) @() $false; Profile = "LegacyMbrOnly"; Rule = 4 }
+        )
+        foreach ($fixture in $profiles) {
+            Assert-Eq $fixture.Info.PhysicalUsbList[0].BootMediaProfile $fixture.Profile "$($fixture.Profile) detected"
+            $mediaDecision = Resolve-UsbBootDecision $mockSysHp $diagCleanUefi $fixture.Info @() 1
+            Assert-Eq $mediaDecision.Rule $fixture.Rule "$($fixture.Profile) decision rule"
+        }
+
+        function Resolve-DosDeviceTarget([string]$dosDeviceName) {
+            if ($dosDeviceName -eq "V:") { return "\Device\HarddiskVolume97" }
+        }
+        Assert-Eq (Get-BcdPartitionIdentity "partition=V:") (Get-BcdPartitionIdentity "partition=\Device\HarddiskVolume97") "BCD read-back matches a drive letter to the verified NT volume"
+        Assert-Eq (Get-BcdPartitionIdentity "\Device\HarddiskVolume98") "\Device\HarddiskVolume98" "BCD read-back preserves a different partition identity"
+        Assert-Eq (Get-BcdPartitionIdentity "unknown") "" "BCD read-back rejects unresolved device tokens"
+
+        & {
+            $registration = @{ Commands = @(); TargetId = "{66666666-1111-1111-1111-111111111111}" }
+            function New-FirmwareApplicationBcdObject { return @{ Success = $true; Guid = $registration.TargetId } }
+            function Remove-StaleToolFirmwareEntries {}
+            function Set-VerifiedBootSequence { return @{ Success = $true } }
+            function Invoke-SafeRebootCore { throw "The engine tried to reboot without -Reboot" }
+            function Invoke-NativeOem([string]$fileName, [string]$arguments) {
+                if ($fileName -ne "bcdedit.exe") { throw "Unexpected native command: $fileName" }
+                $registration.Commands += $arguments
+                if ($arguments -eq "/enum $($registration.TargetId)") {
+                    return @{
+                        ExitCode = 0; Lines = @("---------------", "identifier $($registration.TargetId)",
+                            "device partition=V:", "path $efi", "description Ventoy Test")
+                    }
+                }
+                return @{ ExitCode = 0; Lines = @() }
+            }
+
+            $staged = Invoke-OneClickDirectUsbBoot $mockSysHp $signedVentoy
+            Assert-True ($staged.Success -and $staged.Registered -and -not $staged.RebootResult) "The shared API schedules a verified FAT16 target without reboot by default"
+            Assert-Eq $staged.Method "BCD" "The shared API reports the selected BCD path"
+            Assert-True ($registration.Commands -contains ("/set " + $registration.TargetId + " device partition=\Device\HarddiskVolume97")) "BCD registers hidden VTOYEFI by NT device before reading back its drive-letter alias"
+        }
+
+        & {
+            function Invoke-DirectUsbEfiBootSetup { return @{ Success = $false; UnsafeToReboot = $false; Error = "Mock BcdStore failure" } }
+            function Invoke-UefiVariableUsbBootSetup { return @{ Success = $true; UnsafeToReboot = $false; Error = "" } }
+            function Invoke-SafeRebootCore { throw "The engine tried to reboot without -Reboot" }
+            $staged = Invoke-OneClickDirectUsbBoot $mockSysHp $signedVentoy
+            Assert-Eq $staged.Method "UEFI Variable MBR" "The shared API uses the MBR variable route after BCD refusal"
+            Assert-True ($staged.Success -and $staged.Registered -and -not $staged.RebootResult) "A verified MBR variable registration completes the one-time boot API"
+        }
+    }
 } finally {
     $testDirectory = Get-Item -LiteralPath $tmpRoot -ErrorAction SilentlyContinue
     if ($testDirectory -and $testDirectory.Parent.FullName -eq $repoRoot -and
@@ -1297,6 +1545,7 @@ Write-Host "`n=== 5. Live Authenticode & CLI Subprocess Smoke Test ===" -Foregro
 $winBootMgfw = Join-Path $env:SystemRoot "Boot\EFI\bootmgfw.efi"
 if (Test-Path -LiteralPath $winBootMgfw) {
     Assert-Eq (Get-EfiSecureBootSignStatus $winBootMgfw) "SignedWindowsPca" "Windows bootmgfw.efi verified as SignedWindowsPca"
+    Assert-True (-not (Test-MicrosoftUefiCaSignature $winBootMgfw)) "Cache-only Authenticode verifier distinguishes the Windows PCA from third-party UEFI CAs"
 }
 
 $helpRun = Invoke-NativeOem "cmd.exe" ('/c ""' + $batPath + '" --help"')
@@ -1304,6 +1553,37 @@ Assert-Eq $helpRun.ExitCode 0 "OneClick_USB_Boot.bat --help exits 0"
 Assert-True (($helpRun.StdOut + $helpRun.StdErr) -match "OneClick USB Booting Helper") "OneClick_USB_Boot.bat --help prints header"
 
 $testPowerShell = Join-Path $PSHOME "powershell.exe"
+
+$manifest = Get-Content -LiteralPath (Join-Path $repoRoot "engine-manifest.json") -Raw | ConvertFrom-Json
+$engineLoader = @'
+$ErrorActionPreference = "Stop"
+$root = __REPO_ROOT__
+$manifest = Get-Content -LiteralPath (Join-Path $root "engine-manifest.json") -Raw | ConvertFrom-Json
+$loaded = @(foreach ($module in $manifest.modules) { . (Join-Path $root $module) })
+$missing = @($manifest.publicFunctions | Where-Object { -not (Get-Command -Name $_ -CommandType Function -ErrorAction SilentlyContinue) })
+if ($loaded.Count -or $missing.Count -or (Get-Command -Name Start-OneClickUsbMain -ErrorAction SilentlyContinue)) { exit 1 }
+[Console]::WriteLine($script:OneClickUsbEngineApiVersion + "/" + $manifest.publicFunctions.Count)
+'@
+$engineLoader = $engineLoader.Replace("__REPO_ROOT__", "'" + $repoRoot.Replace("'", "''") + "'")
+$engineLoaderArgs = "-NoProfile -ExecutionPolicy Bypass -EncodedCommand " + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($engineLoader))
+$engineLoaderRun = Invoke-NativeOem $testPowerShell $engineLoaderArgs
+Assert-Eq $engineLoaderRun.ExitCode 0 "Engine modules load in a fresh process without executing CLI code"
+Assert-Eq $engineLoaderRun.StdOut.Trim() "1.0/17" "Engine API version and all 17 public functions are available"
+Assert-Eq $manifest.engineVersion (Get-Content -LiteralPath (Join-Path $repoRoot "VERSION") -Raw).Trim() "Engine manifest matches the distribution version"
+
+$statusCommand = '/d /c ""' + $batPath + '" --status --json --target-disk 2147483647 --no-pause --delay 0"'
+$statusRun = Invoke-NativeOem "cmd.exe" $statusCommand
+$statusJson = ConvertFrom-Json -InputObject $statusRun.StdOut
+Assert-Eq $statusRun.ExitCode 0 "--status --json exits successfully with a missing target"
+Assert-Eq $statusJson.ApiVersion $manifest.apiVersion "--status --json returns one JSON document with the API version"
+Assert-Eq $statusJson.Snapshot.TargetDisk 2147483647 "The batch wrapper forwards target-disk with more than four arguments"
+Assert-Eq $statusJson.Snapshot.Decision.ReasonCode "TARGET_USB_NOT_FOUND" "Target selection never falls back to another USB"
+
+$dryRun = Invoke-NativeOem "cmd.exe" ('/d /c ""' + $batPath + '" --dry-run --json --target-disk 2147483647"')
+$dryJson = ConvertFrom-Json -InputObject $dryRun.StdOut
+Assert-Eq $dryRun.ExitCode 1 "--dry-run --json retains the Rule 1 exit code"
+Assert-Eq $dryJson.Mode "dry-run" "--dry-run --json returns a JSON result even on Rule 1"
+
 $pipeScript = '[Console]::Out.Write(("a" * 131072)); [Console]::Error.Write(("b" * 131072)); [Console]::Out.Write([Console]::In.ReadToEnd().Length)'
 $pipeArgs = "-NoProfile -EncodedCommand " + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($pipeScript))
 $pipeRun = Invoke-NativeOem $testPowerShell $pipeArgs ("c" * 131072) 10000

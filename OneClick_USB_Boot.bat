@@ -2940,6 +2940,116 @@ function Get-MultiBootManagerTagOnRoot([string]$rootPath) {
  return ""
 }
 
+# Verify the PE signature and its Microsoft UEFI CA when the Windows trust store lacks the root.
+function Test-MicrosoftUefiCaSignature([string]$efiFilePath) {
+ if (-not ("OneClickUsbSignature.Trust" -as [type])) {
+  Add-Type -Language CSharp -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography.X509Certificates;
+
+namespace OneClickUsbSignature
+{
+ public static class Trust
+ {
+  [StructLayout(LayoutKind.Sequential)]
+  private struct TrustFile
+  {
+   public uint Size;
+   public IntPtr Path;
+   public IntPtr FileHandle;
+   public IntPtr KnownSubject;
+  }
+
+  [StructLayout(LayoutKind.Sequential)]
+  private struct TrustData
+  {
+   public uint Size;
+   public IntPtr PolicyCallback;
+   public IntPtr SipClient;
+   public uint UiChoice;
+   public uint RevocationChecks;
+   public uint UnionChoice;
+   public IntPtr File;
+   public uint StateAction;
+   public IntPtr StateData;
+   public IntPtr UrlReference;
+   public uint ProviderFlags;
+   public uint UiContext;
+   public IntPtr SignatureSettings;
+  }
+
+  [StructLayout(LayoutKind.Sequential)]
+  private struct ProviderCertificate
+  {
+   public uint Size;
+   public IntPtr Context;
+  }
+
+  [DllImport("wintrust.dll", ExactSpelling = true)]
+  private static extern int WinVerifyTrust(IntPtr window, ref Guid action, ref TrustData data);
+
+  [DllImport("wintrust.dll", ExactSpelling = true)]
+  private static extern IntPtr WTHelperProvDataFromStateData(IntPtr state);
+
+  [DllImport("wintrust.dll", ExactSpelling = true)]
+  private static extern IntPtr WTHelperGetProvSignerFromChain(IntPtr provider, uint signer, bool counterSigner, uint counterIndex);
+
+  [DllImport("wintrust.dll", ExactSpelling = true)]
+  private static extern IntPtr WTHelperGetProvCertFromChain(IntPtr signer, uint certificate);
+
+  public static bool HasMicrosoftUefiCa(string path)
+  {
+   const uint UntrustedRoot = 0x800B0109;
+   const uint CacheOnlyUrlRetrieval = 0x1000;
+   Guid action = new Guid("00AAC56B-CD44-11d0-8CC2-00C04FC295EE");
+   TrustFile file = new TrustFile { Size = (uint)Marshal.SizeOf(typeof(TrustFile)) };
+   TrustData data = new TrustData {
+    Size = (uint)Marshal.SizeOf(typeof(TrustData)), UiChoice = 2, UnionChoice = 1,
+    StateAction = 1, ProviderFlags = CacheOnlyUrlRetrieval
+   };
+
+   try
+   {
+    file.Path = Marshal.StringToHGlobalUni(path);
+    data.File = Marshal.AllocHGlobal((int)file.Size);
+    Marshal.StructureToPtr(file, data.File, false);
+    uint result = unchecked((uint)WinVerifyTrust(new IntPtr(-1), ref action, ref data));
+    if ((result != 0 && result != UntrustedRoot) || data.StateData == IntPtr.Zero) return false;
+
+    IntPtr provider = WTHelperProvDataFromStateData(data.StateData);
+    if (provider == IntPtr.Zero) return false;
+    IntPtr signer = WTHelperGetProvSignerFromChain(provider, 0, false, 0);
+    if (signer == IntPtr.Zero) return false;
+    IntPtr issuer = WTHelperGetProvCertFromChain(signer, 1);
+    if (issuer == IntPtr.Zero) return false;
+    ProviderCertificate ca = (ProviderCertificate)Marshal.PtrToStructure(issuer, typeof(ProviderCertificate));
+    if (ca.Context == IntPtr.Zero) return false;
+    using (X509Certificate2 certificate = new X509Certificate2(ca.Context))
+    {
+     string thumbprint = certificate.Thumbprint;
+     return thumbprint == "46DEF63B5CE61CF8BA0DE2E6639C1019D0ED14F3" || // Microsoft Corporation UEFI CA 2011
+            thumbprint == "B5EEB4A6706048073F0ED296E7F580A790B59EAA";    // Microsoft UEFI CA 2023
+    }
+   }
+   finally
+   {
+    if (data.StateData != IntPtr.Zero)
+    {
+     data.StateAction = 2;
+     WinVerifyTrust(new IntPtr(-1), ref action, ref data);
+    }
+    if (data.File != IntPtr.Zero) Marshal.FreeHGlobal(data.File);
+    if (file.Path != IntPtr.Zero) Marshal.FreeHGlobal(file.Path);
+   }
+  }
+ }
+}
+'@
+ }
+ return [OneClickUsbSignature.Trust]::HasMicrosoftUefiCa($efiFilePath)
+}
+
 # Returns: "SignedWindowsPca", "SignedUefiCa", "Unsigned", or "Unknown"
 function Get-EfiSecureBootSignStatus([string]$fullEfiFilePath) {
  if ([string]::IsNullOrWhiteSpace($fullEfiFilePath)) { return "Unknown" }
@@ -2954,8 +3064,11 @@ function Get-EfiSecureBootSignStatus([string]$fullEfiFilePath) {
   if ($sig.Status -in @("Valid", "NotTrusted") -and ($iss -match "(?i)Microsoft\s+Windows\s+Production\s+PCA|Windows\s+UEFI\s+CA\s+2023" -or ($sig.Status -eq "Valid" -and $subj -match "(?i)CN=Microsoft\s+Windows(?:,|$)"))) {
    return "SignedWindowsPca"
   }
-  if ($sig.Status -in @("Valid", "NotTrusted") -and $iss -match "(?i)CN=Microsoft(?:\s+Corporation)?\s+UEFI\s+CA\b") {
-   return "SignedUefiCa"
+  if ($iss -match "(?i)CN=Microsoft(?:\s+Corporation)?\s+UEFI\s+CA\b") {
+   if ($sig.Status -eq "Valid" -or
+       ($sig.Status -in @("UnknownError", "NotTrusted") -and (Test-MicrosoftUefiCaSignature $fullEfiFilePath))) {
+    return "SignedUefiCa"
+   }
   }
   return "Unknown"
  } catch {
@@ -4702,7 +4815,7 @@ function Invoke-OneClickDirectUsbBoot($sysInfo, $decision, [switch]$Reboot) {
 
 $script:ToolVersion = "1.1.0"
 $script:BuildDate = "2026-12-02"
-$script:BuildCommit = "cc5e1c1"
+$script:BuildCommit = "68a99f1"
 
 function Parse-CliOptions([array]$rawArgs) {
  $opts = [PSCustomObject]@{
