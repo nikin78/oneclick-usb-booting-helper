@@ -51,11 +51,31 @@ if ($gitExe) {
     } catch {}
 }
 
-$moduleOrder = @(
-    "01_Bootstrap_And_Helpers.bat",
+$engineModules = @(
+    "01_Engine_Helpers.ps1",
     "02_Disk_And_Usb_Classifier.ps1",
     "03_Vendor_Bios_Diagnostics.ps1",
     "04_Usb_Boot_Engine.ps1"
+)
+$moduleOrder = @("01_Bootstrap_And_Helpers.bat") + $engineModules + @("05_Cli_Entry.ps1")
+$publicFunctions = @(
+    "Get-DiskInventory",
+    "Get-ClassifiedDisks",
+    "Get-DiskPartitionsNormalized",
+    "Invoke-WithEspMount",
+    "Test-SiblingPartitionsForWinPE",
+    "Get-SystemInfo",
+    "Get-BootModeDiagnostics",
+    "Test-IsUefiBoot",
+    "Get-BiosDiagnostics",
+    "Get-PhysicalUsbInfo",
+    "Find-MatchedUsbNvramEntries",
+    "Select-PreferredNativeNvramEntry",
+    "Invoke-DirectUsbEfiBootSetup",
+    "Invoke-UefiVariableUsbBootSetup",
+    "Invoke-OneClickDirectUsbBoot",
+    "Resolve-UsbBootDecision",
+    "Get-UsbBootFullSnapshot"
 )
 
 function Test-PureAsciiBytes {
@@ -123,6 +143,7 @@ if (-not $VerifyOnly) {
             $allErrors += "${modName}: UTF-8 BOM detected (must be pure ASCII without BOM)"
         }
         $allErrors += Test-PureAsciiBytes -Bytes $rawBytes -Label $modName
+        $allErrors += Test-StrictCrlf -Bytes $rawBytes -Label $modName
 
         $rawText = [System.Text.Encoding]::ASCII.GetString($rawBytes)
         $chunks += (Normalize-ToCrlf -Text $rawText)
@@ -172,7 +193,7 @@ if ($outText -notmatch '(?m)^#>\r?$') {
 # 4. PowerShell AST Syntax Check
 $tokens = $null
 $parseErrors = $null
-$null = [System.Management.Automation.Language.Parser]::ParseInput($outText, [ref]$tokens, [ref]$parseErrors)
+$ast = [System.Management.Automation.Language.Parser]::ParseInput($outText, [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors -and $parseErrors.Count -gt 0) {
     foreach ($pe in $parseErrors) {
         $allErrors += "${OutputName} PS syntax error at line $($pe.Extent.StartLineNumber) col $($pe.Extent.StartColumnNumber): $($pe.Message)"
@@ -203,6 +224,23 @@ if ($outText -match '__TOOL_VERSION__|__BUILD_DATE__|__BUILD_COMMIT__') {
 }
 if ($outText -notmatch ('\$script:ToolVersion\s*=\s*"' + [regex]::Escape($toolVersion) + '"')) {
     $allErrors += "${OutputName}: Built ToolVersion does not match VERSION file (expected v$toolVersion). Re-run Build-Tool.ps1."
+}
+
+$apiVersion = [regex]::Match($outText, '(?m)^\$script:OneClickUsbEngineApiVersion = "([0-9]+\.[0-9]+)"').Groups[1].Value
+if (-not $apiVersion) { $allErrors += "Missing engine API version" }
+$functionNames = @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false) | ForEach-Object { $_.Name })
+foreach ($functionName in $publicFunctions) {
+    if ($functionName -notin $functionNames) { $allErrors += "Missing engine function: $functionName" }
+}
+if ($allErrors.Count -eq 0 -and -not $VerifyOnly) {
+    $manifest = [ordered]@{
+        engineVersion = $toolVersion
+        apiVersion = $apiVersion
+        modules = @($engineModules | ForEach-Object { "modules/$_" })
+        publicFunctions = $publicFunctions
+    }
+    $manifestText = ConvertTo-Json -InputObject $manifest -Depth 3
+    [IO.File]::WriteAllText((Join-Path $repoRoot "engine-manifest.json"), ((Normalize-ToCrlf $manifestText) + [Environment]::NewLine), [Text.Encoding]::ASCII)
 }
 
 $lineCount = ($outText -split "`r`n").Count

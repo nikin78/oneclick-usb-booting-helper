@@ -1,0 +1,29 @@
+{
+    "engineVersion":  "1.1.0",
+    "apiVersion":  "1.0",
+    "modules":  [
+                    "modules/01_Engine_Helpers.ps1",
+                    "modules/02_Disk_And_Usb_Classifier.ps1",
+                    "modules/03_Vendor_Bios_Diagnostics.ps1",
+                    "modules/04_Usb_Boot_Engine.ps1"
+                ],
+    "publicFunctions":  [
+                            "Get-DiskInventory",
+                            "Get-ClassifiedDisks",
+                            "Get-DiskPartitionsNormalized",
+                            "Invoke-WithEspMount",
+                            "Test-SiblingPartitionsForWinPE",
+                            "Get-SystemInfo",
+                            "Get-BootModeDiagnostics",
+                            "Test-IsUefiBoot",
+                            "Get-BiosDiagnostics",
+                            "Get-PhysicalUsbInfo",
+                            "Find-MatchedUsbNvramEntries",
+                            "Select-PreferredNativeNvramEntry",
+                            "Invoke-DirectUsbEfiBootSetup",
+                            "Invoke-UefiVariableUsbBootSetup",
+                            "Invoke-OneClickDirectUsbBoot",
+                            "Resolve-UsbBootDecision",
+                            "Get-UsbBootFullSnapshot"
+                        ]
+}

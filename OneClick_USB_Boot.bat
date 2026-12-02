@@ -4,12 +4,20 @@ setlocal EnableDelayedExpansion
 set "ONECLICK_CMD_LINE=!CMDCMDLINE!"
 setlocal DisableDelayedExpansion
 set "SELF_PATH=%~f0"
-set "SELF_ARG1=%~1"
-set "SELF_ARG2=%~2"
-set "SELF_ARG3=%~3"
-set "SELF_ARG4=%~4"
+set "ONECLICK_ARG_COUNT=0"
+set "ONECLICK_JSON="
+:COLLECT_ARGS
+if "%~1"=="" goto :ARGS_READY
+set /a ONECLICK_ARG_COUNT+=1 >nul
+set "SELF_ARG%ONECLICK_ARG_COUNT%=%~1"
+if /i "%~1"=="--json" set "ONECLICK_JSON=1"
+shift
+goto :COLLECT_ARGS
+
+:ARGS_READY
 cd /d "%SystemRoot%\System32"
 
+if defined ONECLICK_JSON goto :RUN_ELEVATED
 if /i "%SystemDrive%"=="X:" goto :RUN_ELEVATED
 if /i "%SELF_ARG1%"=="--help" goto :RUN_ELEVATED
 if /i "%SELF_ARG1%"=="/help" goto :RUN_ELEVATED
@@ -20,20 +28,16 @@ if %errorlevel% equ 0 goto :RUN_ELEVATED
 fltmc >nul 2>&1
 if %errorlevel% equ 0 goto :RUN_ELEVATED
 
-"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -Command "$p=$env:SELF_PATH;$a1=[string]$env:SELF_ARG1;$a2=[string]$env:SELF_ARG2;$a3=[string]$env:SELF_ARG3;$a4=[string]$env:SELF_ARG4;$noP=@($a1,$a2,$a3,$a4)|Where-Object{$_ -match '^(?i)(--no-pause|/no-pause|--nopause|/nopause)$'};$staged=$null;try{$isNet=$p.StartsWith('\\');if(-not $isNet){try{$rt=[IO.Path]::GetPathRoot($p);if($rt -and ([IO.DriveInfo]$rt).DriveType -eq 'Network'){$isNet=$true}}catch{}};$target=$p;if($isNet){$bytes=[IO.File]::ReadAllBytes($p);$dirs=@($env:TEMP,(Join-Path $env:LOCALAPPDATA 'Temp'),(Join-Path $env:PUBLIC 'Documents'))|Where-Object{$_ -and (Test-Path -LiteralPath $_)};foreach($d in $dirs){$owned=$false;try{$rt2=[IO.Path]::GetPathRoot($d);if($rt2 -and ([IO.DriveInfo]$rt2).DriveType -eq 'Network'){continue};$cand=Join-Path $d ('OneClick_USB_Stage_'+[guid]::NewGuid().ToString('N')+'.tmp');$tempFile=[IO.File]::Open($cand,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None);$owned=$true;try{$tempFile.Write($bytes,0,$bytes.Length)}finally{$tempFile.Dispose()};$staged=$cand;break}catch{if($owned){Remove-Item -LiteralPath $cand -Force -ErrorAction SilentlyContinue}}};if(-not $staged){throw 'Cannot stage script from network share to a local temp folder.'};$target=$staged};$q=[string][char]39;$eT=$target.Replace($q,$q+$q);$eO=$p.Replace($q,$q+$q);$e1=$a1.Replace($q,$q+$q);$e2=$a2.Replace($q,$q+$q);$e3=$a3.Replace($q,$q+$q);$e4=$a4.Replace($q,$q+$q);$stFlag=if($staged){'1'}else{'0'};$del=if($staged){'Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue'}else{''};$run='$p='+$q+$eT+$q+';$env:SELF_PATH='+$q+$eO+$q+';$env:SELF_ARG1='+$q+$e1+$q+';$env:SELF_ARG2='+$q+$e2+$q+';$env:SELF_ARG3='+$q+$e3+$q+';$env:SELF_ARG4='+$q+$e4+$q+';$env:ONECLICK_STAGED='+$q+$stFlag+$q+';$env:ONECLICK_UAC_WINDOW='+$q+'1'+$q+';Set-Location (Join-Path $env:SystemRoot '+$q+'System32'+$q+');try{try{$c=[IO.File]::ReadAllText($p,[Text.Encoding]::ASCII)}finally{'+$del+'};Invoke-Expression $c}catch{Write-Host ('+$q+'[FATAL] '+$q+'+$_.Exception.Message) -ForegroundColor Red;Read-Host '+$q+'Press Enter to exit'+$q+'|Out-Null;exit 1}';$b64=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($run));$psExe=Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe';Start-Process -FilePath $psExe -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand',$b64) -Verb RunAs}catch{if($staged){Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue};$ex=$_.Exception;$w32=if($ex -is [System.ComponentModel.Win32Exception]){$ex}elseif($ex.InnerException -is [System.ComponentModel.Win32Exception]){$ex.InnerException}else{$null};if($w32 -and $w32.NativeErrorCode -eq 1223){exit 0};Write-Host ('[UAC/LAUNCH ERROR] '+$ex.Message) -ForegroundColor Red;if(-not $noP){Read-Host 'Press Enter to exit'|Out-Null};exit 1}"
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -Command "$p=$env:SELF_PATH;$cli=@(for($i=1;$i -le [int]$env:ONECLICK_ARG_COUNT;$i++){[Environment]::GetEnvironmentVariable('SELF_ARG'+$i)});$noP=$cli|Where-Object{$_ -match '^(?i)(--no-pause|/no-pause|--nopause|/nopause)$'};$staged=$null;try{$isNet=$p.StartsWith('\\');if(-not $isNet){try{$rt=[IO.Path]::GetPathRoot($p);if($rt -and ([IO.DriveInfo]$rt).DriveType -eq 'Network'){$isNet=$true}}catch{}};$target=$p;if($isNet){$bytes=[IO.File]::ReadAllBytes($p);$dirs=@($env:TEMP,(Join-Path $env:LOCALAPPDATA 'Temp'),(Join-Path $env:PUBLIC 'Documents'))|Where-Object{$_ -and (Test-Path -LiteralPath $_)};foreach($d in $dirs){$owned=$false;try{$rt2=[IO.Path]::GetPathRoot($d);if($rt2 -and ([IO.DriveInfo]$rt2).DriveType -eq 'Network'){continue};$cand=Join-Path $d ('OneClick_USB_Stage_'+[guid]::NewGuid().ToString('N')+'.tmp');$tempFile=[IO.File]::Open($cand,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None);$owned=$true;try{$tempFile.Write($bytes,0,$bytes.Length)}finally{$tempFile.Dispose()};$staged=$cand;break}catch{if($owned){Remove-Item -LiteralPath $cand -Force -ErrorAction SilentlyContinue}}};if(-not $staged){throw 'Cannot stage script from network share to a local temp folder.'};$target=$staged};$q=[string][char]39;$eT=$target.Replace($q,$q+$q);$eO=$p.Replace($q,$q+$q);$argSetup='$env:ONECLICK_ARG_COUNT='+$cli.Count+';';for($i=0;$i -lt $cli.Count;$i++){$argSetup+='$env:SELF_ARG'+($i+1)+'='+$q+$cli[$i].Replace($q,$q+$q)+$q+';'};$stFlag=if($staged){'1'}else{'0'};$del=if($staged){'Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue'}else{''};$run='$p='+$q+$eT+$q+';$env:SELF_PATH='+$q+$eO+$q+';'+$argSetup+'$env:ONECLICK_STAGED='+$q+$stFlag+$q+';$env:ONECLICK_UAC_WINDOW='+$q+'1'+$q+';Set-Location (Join-Path $env:SystemRoot '+$q+'System32'+$q+');try{try{$c=[IO.File]::ReadAllText($p,[Text.Encoding]::ASCII)}finally{'+$del+'};Invoke-Expression $c}catch{Write-Host ('+$q+'[FATAL] '+$q+'+$_.Exception.Message) -ForegroundColor Red;Read-Host '+$q+'Press Enter to exit'+$q+'|Out-Null;exit 1}';$b64=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($run));$psExe=Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe';Start-Process -FilePath $psExe -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand',$b64) -Verb RunAs}catch{if($staged){Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue};$ex=$_.Exception;$w32=if($ex -is [System.ComponentModel.Win32Exception]){$ex}elseif($ex.InnerException -is [System.ComponentModel.Win32Exception]){$ex.InnerException}else{$null};if($w32 -and $w32.NativeErrorCode -eq 1223){exit 0};Write-Host ('[UAC/LAUNCH ERROR] '+$ex.Message) -ForegroundColor Red;if(-not $noP){Read-Host 'Press Enter to exit'|Out-Null};exit 1}"
 exit /b %errorlevel%
 
 :RUN_ELEVATED
 "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -Command "try{$c=[System.IO.File]::ReadAllText($env:SELF_PATH,[System.Text.Encoding]::ASCII);Invoke-Expression $c}catch{Write-Host ('[FATAL] '+$_.Exception.Message) -ForegroundColor Red;exit 1}"
 exit /b %errorlevel%
 #>
-
 # ==============================================================================
-# OneClick USB Booting Helper (CLI Edition)
-# 100% Pure ASCII Single Hybrid Batch/PowerShell Utility
+# Module 01: Shared PowerShell helpers for the boot engine and CLI
 # ==============================================================================
-try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
-
 function U([string]$str) {
  if ($null -eq $str) { return "" }
  return [regex]::Replace($str, '\\u([0-9a-fA-F]{4})', {
@@ -42,10 +46,6 @@ function U([string]$str) {
  })
 }
 
-$ErrorActionPreference = "Continue"
-$script:ToolVersion = "1.1.0"
-$script:BuildDate = "2026-11-30"
-$script:BuildCommit = "4840e0c"
 $script:FirmwareEntryLabel = "OneClick USB Boot"
 $script:GptEfiGuid = "{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}"
 $script:GptRecoveryGuid = "{de94bba4-06d1-4d40-a16a-bfd50179d6ac}"
@@ -2704,8 +2704,10 @@ function Get-BiosDiagnostics($sysInfo, [array]$usbDisks, [array]$bcdEntries, [in
 }
 # ==============================================================================
 # Module 04: Physical USB Inspection, Multi-Boot Detection, Verified Direct Boot,
-#            4-Rule Decision Engine & Concise CLI Entrypoint
+#            4-Rule Decision Engine
 # ==============================================================================
+
+$script:OneClickUsbEngineApiVersion = "1.0"
 
 function ConvertTo-SafeDeviceRegex([string]$token) {
  if ([string]::IsNullOrWhiteSpace($token)) { return "" }
@@ -4240,7 +4242,7 @@ function Resolve-UsbBootDecision($sysInfo, $diag, $usbInfo, [array]$matchedEntri
  }
 }
 
-function Get-UsbBootFullSnapshot([bool]$probeHidden = $true) {
+function Get-UsbBootFullSnapshot([bool]$probeHidden = $true, [int]$targetDisk = -1) {
  $sysInfo = Get-SystemInfo
  $bcdRes = Invoke-NativeOem "bcdedit.exe" "/enum firmware"
  $entries = @(if ($bcdRes.ExitCode -eq 0) { Parse-BcdFirmwareLines $bcdRes.Lines })
@@ -4250,6 +4252,10 @@ function Get-UsbBootFullSnapshot([bool]$probeHidden = $true) {
  $diskSplit = Get-ClassifiedDisks $isWinPE $inventory
  $usbDisks = @($diskSplit.UsbDisks)
  $internalDisks = @($diskSplit.InternalDisks)
+ if ($targetDisk -ge 0) {
+  $internalDisks += @($usbDisks | Where-Object { $_.Number -ne $targetDisk })
+  $usbDisks = @($usbDisks | Where-Object { $_.Number -eq $targetDisk })
+ }
 
  $internalDrivePatterns = @()
  $internalModelPatterns = @()
@@ -4278,7 +4284,8 @@ function Get-UsbBootFullSnapshot([bool]$probeHidden = $true) {
   $matchDrvPats = if ($bootOnlyUsbs.Count -eq 1) { $bootOnlyUsbs[0].DevicePatterns } else { $usbInfo.UsbDrivePatterns }
   $matchModPats = if ($bootOnlyUsbs.Count -eq 1) { $bootOnlyUsbs[0].ModelPatterns } else { $usbInfo.UsbStrictModelPatterns }
   $matchPrtPats = if ($bootOnlyUsbs.Count -eq 1 -and $bootOnlyUsbs[0].PSObject.Properties["PartPatterns"]) { $bootOnlyUsbs[0].PartPatterns } else { $usbInfo.UsbPartPatterns }
-  $allowGenericFallback = [bool]$usbInfo.AnyEfiReadyUsb
+  $allowGenericFallback = ($targetDisk -lt 0 -and $usbInfo.AnyEfiReadyUsb)
+  if ($targetDisk -ge 0) { $matchPrtPats = @() }
   $matchedEntries = @(Find-MatchedUsbNvramEntries `
    $entries `
    $internalDrivePatterns `
@@ -4297,8 +4304,13 @@ function Get-UsbBootFullSnapshot([bool]$probeHidden = $true) {
 
  $diag = Get-BiosDiagnostics $sysInfo $usbDisks $entries $matchedEntries.Count ($bcdRes.ExitCode -eq 0) $inventory
  $decision = Resolve-UsbBootDecision $sysInfo $diag $usbInfo $matchedEntries $usbDisks.Count
+ if ($targetDisk -ge 0 -and $usbDisks.Count -eq 0) {
+  $decision.ReasonCode = "TARGET_USB_NOT_FOUND"
+  $decision.Detail = "Disk $targetDisk is not a detected USB disk."
+ }
 
  return [PSCustomObject]@{
+  TargetDisk = if ($targetDisk -ge 0) { $targetDisk } else { $null }
   SysInfo = $sysInfo
   BiosDiag = $diag
   UsbDisks = $usbDisks
@@ -4308,10 +4320,142 @@ function Get-UsbBootFullSnapshot([bool]$probeHidden = $true) {
  }
 }
 
+# Select the best native motherboard NVRAM entry:
+# 1) Tier 1 match on BestBootPart -> 2) Exact Tier 2/3 match mentioning BestBootPartNum -> 3) Exact Tier 2/3 match with firmware USB hardware path (Device='') -> 4) Remaining exact match when CanDirectEfiBoot is false (or non-HP/Dell)
+function Select-PreferredNativeNvramEntry($targetUsb, [array]$matchedEntries, $sysInfo = $null) {
+ if (-not $matchedEntries -or $matchedEntries.Count -eq 0) { return $null }
+ $bestPartPats = @(if ($targetUsb -and $targetUsb.PSObject.Properties["BestPartPatterns"]) { $targetUsb.BestPartPatterns })
+ $bestPartRe = if ($bestPartPats.Count -gt 0) {
+  (@($bestPartPats | ForEach-Object { ConvertTo-SafeDeviceRegex ([string]$_) } | Where-Object { $_ }) | Select-Object -Unique) -join "|"
+ } else { "" }
+ $bestPNum = if ($targetUsb -and $targetUsb.PSObject.Properties["BestBootPartNum"]) { [int]$targetUsb.BestBootPartNum } else { 0 }
+ $strictFatOem = ($sysInfo -and $sysInfo.HintVendor -in @("HP", "Dell", "Lenovo", "LG", "Surface"))
+ $requirePreferredPart = ($strictFatOem -and $targetUsb.CanDirectEfiBoot)
+
+ # 1) Tier 1 match pointing explicitly to the highest-scored boot partition
+ if ($bestPartRe) {
+  $t1 = $matchedEntries | Where-Object { $_.MatchTier -eq 1 -and ([string]$_.Device -match $bestPartRe) } | Select-Object -First 1
+  if ($t1) { return $t1 }
+ }
+
+ # 2) Exact Tier 2/3 UEFI match (native motherboard PciRoot/USB entry; excludes Legacy CSM BBS placeholders)
+ $exactTier23 = @($matchedEntries | Where-Object {
+  if (-not $_.IsExact -or $_.MatchTier -notin @(2, 3) -or -not (Test-IsConfirmedUefiNvramEntry $_)) { return $false }
+  if (-not $requirePreferredPart) { return $true }
+  $device = ([string]$_.Device).Trim()
+  if ($device) { return ($bestPartRe -and $device -match $bestPartRe) }
+  if ($bestPNum -gt 0 -and [string]$_.Description -match "(?i)(?:Partition|Part)\s*(\d+)\b") {
+   return ($matches[1] -eq [string]$bestPNum)
+  }
+  return $true
+ })
+ if ($exactTier23.Count -gt 0) {
+  if ($bestPNum -gt 0) {
+   $partSpecific = $exactTier23 | Where-Object { [string]$_.Description -match ("(?i)(?:Partition|Part)\s*" + $bestPNum + "\b") } | Select-Object -First 1
+   if ($partSpecific) { return $partSpecific }
+  }
+  $fwHwEntry = $exactTier23 | Where-Object { ([string]$_.Device).Trim() -eq "" } | Select-Object -First 1
+  if ($fwHwEntry) { return $fwHwEntry }
+  return $exactTier23[0]
+ }
+
+ # 3) Remaining confirmed UEFI exact match on a sibling partition (safe on AMI boards that enumerated that partition themselves; skipped on strict FAT-only OEMs when a separate FAT ESP exists)
+ if (-not $requirePreferredPart) {
+  $anyExact = $matchedEntries | Where-Object { $_.IsExact -and (Test-IsConfirmedUefiNvramEntry $_) } | Select-Object -First 1
+  if ($anyExact) { return $anyExact }
+ }
+
+ return $null
+}
+
+function Invoke-OneClickDirectUsbBoot($sysInfo, $decision, [switch]$Reboot) {
+ if (-not $decision.TargetUsb -or ($decision.Rule -and $decision.Rule -ne 2)) {
+  return [PSCustomObject]@{ Success = $false; Registered = $false; Method = ""; UnsafeToReboot = $false; Error = "DIRECT_USB_BOOT_REQUIRED"; RebootResult = $null }
+ }
+ $targetUsb = $decision.TargetUsb
+ $matched = @($decision.MatchedNvram)
+ $preferredNative = Select-PreferredNativeNvramEntry $targetUsb $matched $sysInfo
+ $otherMatches = @($matched | Where-Object {
+  $_.IsExact -and (-not $preferredNative -or $_.Identifier -ne $preferredNative.Identifier) -and
+  (Select-PreferredNativeNvramEntry $targetUsb @($_) $sysInfo)
+ })
+
+ $allowNonFatFb = (-not ($sysInfo -and $sysInfo.HintVendor -in @("HP", "Dell", "Lenovo", "LG", "Surface")))
+
+ $registeredOk = $false
+ $unsafeToReboot = $false
+ $lastBcdErr = ""
+ $method = ""
+
+ # 1) Prefer verified native motherboard USB NVRAM entry (carries full PciRoot/USB hardware path -> initializes USB even with Fast Boot!)
+ if ($preferredNative) {
+  $seqCheck = Set-VerifiedBootSequence $preferredNative.Identifier
+  if ($seqCheck.Success) {
+   $registeredOk = $true
+   $method = "Native NVRAM"
+  } else {
+   $lastBcdErr = $seqCheck.Error
+   $unsafeToReboot = [bool]$seqCheck.UnsafeToReboot
+  }
+ }
+
+ # 2) Register a firmware application through BcdStore when it is available.
+ if (-not $registeredOk -and -not $unsafeToReboot -and $targetUsb.CanDirectEfiBoot) {
+  $dSet = Invoke-DirectUsbEfiBootSetup $targetUsb $allowNonFatFb
+  if ($dSet.Success) {
+   $registeredOk = $true
+   $method = "BCD"
+  } else {
+   $lastBcdErr = $dSet.Error
+   $unsafeToReboot = [bool]$dSet.UnsafeToReboot
+  }
+ }
+
+ # 3) Reuse verified firmware entries with BCDEdit alone if creation failed.
+ foreach ($candidate in $otherMatches) {
+  if ($registeredOk -or $unsafeToReboot) { break }
+  $seqCheck2 = Set-VerifiedBootSequence $candidate.Identifier
+  $registeredOk = $seqCheck2.Success
+  if ($registeredOk) { $method = "Native NVRAM" }
+  $unsafeToReboot = [bool]$seqCheck2.UnsafeToReboot
+  if (-not $lastBcdErr -or $unsafeToReboot) { $lastBcdErr = $seqCheck2.Error }
+ }
+
+ # 4) Only a USB with a verified GPT/FAT EFI target can use raw firmware variables.
+ if (-not $registeredOk -and -not $unsafeToReboot -and $targetUsb.CanDirectEfiBoot) {
+  $uefiResult = Invoke-UefiVariableUsbBootSetup $targetUsb
+  if ($uefiResult) {
+   $registeredOk = $uefiResult.Success
+   if ($registeredOk) { $method = "UEFI Variable GPT" }
+   $unsafeToReboot = $uefiResult.UnsafeToReboot
+   if ($uefiResult.Error) { $lastBcdErr = ($lastBcdErr + "; " + $uefiResult.Error).TrimStart(';', ' ') }
+  }
+ }
+
+ $rebootResult = if ($registeredOk -and $Reboot) { Invoke-SafeRebootCore "/r /f /t 0" }
+ return [PSCustomObject]@{
+  Success = ($registeredOk -and (-not $Reboot -or $rebootResult.Success))
+  Registered = $registeredOk
+  Method = $method
+  UnsafeToReboot = $unsafeToReboot
+  Error = if ($registeredOk) { [string]$rebootResult.Output } else { $lastBcdErr }
+  RebootResult = $rebootResult
+ }
+}
+# ==============================================================================
+# Module 05: Command-line entry point and interactive reboot prompts
+# ==============================================================================
+
+$script:ToolVersion = "1.1.0"
+$script:BuildDate = "2026-12-02"
+$script:BuildCommit = "583054e"
+
 function Parse-CliOptions([array]$rawArgs) {
  $opts = [PSCustomObject]@{
   DryRun = $false
   Status = $false
+  Json = $false
+  TargetDisk = -1
   Help = $false
   NoPause = $false
   DelaySeconds = 7
@@ -4323,6 +4467,14 @@ function Parse-CliOptions([array]$rawArgs) {
   $delayText = ""
   if ($a -match "^(?i)(--dry-run|/dry-run|--dryrun|/dryrun|-n)$") { $opts.DryRun = $true }
   elseif ($a -match "^(?i)(--status|/status|-s)$") { $opts.Status = $true }
+  elseif ($a -eq "--json") { $opts.Json = $true; $opts.NoPause = $true }
+  elseif ($a -eq "--target-disk") {
+   $diskNumber = 0
+   if (($i + 1) -lt $clean.Count -and $clean[$i + 1] -match "^[0-9]+$" -and [int]::TryParse($clean[$i + 1], [ref]$diskNumber)) {
+    $i++
+    $opts.TargetDisk = $diskNumber
+   } else { $opts.UnknownArg = $a }
+  }
   elseif ($a -match "^(?i)(--help|/help|-h|/\?)$") { $opts.Help = $true }
   elseif ($a -match "^(?i)(--no-pause|/no-pause|--nopause|/nopause)$") { $opts.NoPause = $true }
   elseif ($a -match "^(?i)(--delay|/delay|-t)$") {
@@ -4342,6 +4494,7 @@ function Parse-CliOptions([array]$rawArgs) {
    $opts.DelaySeconds = if ([int]::TryParse($delayText, [ref]$delayValue)) { [Math]::Min(60, $delayValue) } else { 60 }
   }
  }
+ if ($opts.Json -and -not ($opts.Status -or $opts.DryRun) -and -not $opts.UnknownArg) { $opts.UnknownArg = "--json" }
  return $opts
 }
 
@@ -4476,66 +4629,16 @@ function Invoke-BootMenuRebootWithNotice($sysInfo, $decision, $opts) {
  return 1
 }
 
-# Select the best native motherboard NVRAM entry:
-# 1) Tier 1 match on BestBootPart -> 2) Exact Tier 2/3 match mentioning BestBootPartNum -> 3) Exact Tier 2/3 match with firmware USB hardware path (Device='') -> 4) Remaining exact match when CanDirectEfiBoot is false (or non-HP/Dell)
-function Select-PreferredNativeNvramEntry($targetUsb, [array]$matchedEntries, $sysInfo = $null) {
- if (-not $matchedEntries -or $matchedEntries.Count -eq 0) { return $null }
- $bestPartPats = @(if ($targetUsb -and $targetUsb.PSObject.Properties["BestPartPatterns"]) { $targetUsb.BestPartPatterns })
- $bestPartRe = if ($bestPartPats.Count -gt 0) {
-  (@($bestPartPats | ForEach-Object { ConvertTo-SafeDeviceRegex ([string]$_) } | Where-Object { $_ }) | Select-Object -Unique) -join "|"
- } else { "" }
- $bestPNum = if ($targetUsb -and $targetUsb.PSObject.Properties["BestBootPartNum"]) { [int]$targetUsb.BestBootPartNum } else { 0 }
- $strictFatOem = ($sysInfo -and $sysInfo.HintVendor -in @("HP", "Dell", "Lenovo", "LG", "Surface"))
- $requirePreferredPart = ($strictFatOem -and $targetUsb.CanDirectEfiBoot)
-
- # 1) Tier 1 match pointing explicitly to the highest-scored boot partition
- if ($bestPartRe) {
-  $t1 = $matchedEntries | Where-Object { $_.MatchTier -eq 1 -and ([string]$_.Device -match $bestPartRe) } | Select-Object -First 1
-  if ($t1) { return $t1 }
- }
-
- # 2) Exact Tier 2/3 UEFI match (native motherboard PciRoot/USB entry; excludes Legacy CSM BBS placeholders)
- $exactTier23 = @($matchedEntries | Where-Object {
-  if (-not $_.IsExact -or $_.MatchTier -notin @(2, 3) -or -not (Test-IsConfirmedUefiNvramEntry $_)) { return $false }
-  if (-not $requirePreferredPart) { return $true }
-  $device = ([string]$_.Device).Trim()
-  if ($device) { return ($bestPartRe -and $device -match $bestPartRe) }
-  if ($bestPNum -gt 0 -and [string]$_.Description -match "(?i)(?:Partition|Part)\s*(\d+)\b") {
-   return ($matches[1] -eq [string]$bestPNum)
-  }
-  return $true
- })
- if ($exactTier23.Count -gt 0) {
-  if ($bestPNum -gt 0) {
-   $partSpecific = $exactTier23 | Where-Object { [string]$_.Description -match ("(?i)(?:Partition|Part)\s*" + $bestPNum + "\b") } | Select-Object -First 1
-   if ($partSpecific) { return $partSpecific }
-  }
-  $fwHwEntry = $exactTier23 | Where-Object { ([string]$_.Device).Trim() -eq "" } | Select-Object -First 1
-  if ($fwHwEntry) { return $fwHwEntry }
-  return $exactTier23[0]
- }
-
- # 3) Remaining confirmed UEFI exact match on a sibling partition (safe on AMI boards that enumerated that partition themselves; skipped on strict FAT-only OEMs when a separate FAT ESP exists)
- if (-not $requirePreferredPart) {
-  $anyExact = $matchedEntries | Where-Object { $_.IsExact -and (Test-IsConfirmedUefiNvramEntry $_) } | Select-Object -First 1
-  if ($anyExact) { return $anyExact }
- }
-
- return $null
-}
-
 # Execute Rule 2 with Advanced Boot and BIOS Setup available as fallbacks.
 function Invoke-DirectBootSilentOrFallback($sysInfo, $decision, $opts) {
- $targetUsb = $decision.TargetUsb
- $matched = @($decision.MatchedNvram)
- $preferredNative = Select-PreferredNativeNvramEntry $targetUsb $matched $sysInfo
- $otherMatches = @($matched | Where-Object {
-  $_.IsExact -and (-not $preferredNative -or $_.Identifier -ne $preferredNative.Identifier) -and
-  (Select-PreferredNativeNvramEntry $targetUsb @($_) $sysInfo)
- })
- $allowNonFatFb = (-not ($sysInfo -and $sysInfo.HintVendor -in @("HP", "Dell", "Lenovo", "LG", "Surface")))
-
  if ($opts.DryRun) {
+  $targetUsb = $decision.TargetUsb
+  $matched = @($decision.MatchedNvram)
+  $preferredNative = Select-PreferredNativeNvramEntry $targetUsb $matched $sysInfo
+  $otherMatches = @($matched | Where-Object {
+   $_.IsExact -and (-not $preferredNative -or $_.Identifier -ne $preferredNative.Identifier) -and
+   (Select-PreferredNativeNvramEntry $targetUsb @($_) $sysInfo)
+  })
   $method = if ($preferredNative) {
    "NATIVE_NVRAM_BOOTSEQUENCE (" + $preferredNative.Identifier + " : " + $preferredNative.Description + ")"
   } elseif ($targetUsb.CanDirectEfiBoot) {
@@ -4548,54 +4651,10 @@ function Invoke-DirectBootSilentOrFallback($sysInfo, $decision, $opts) {
   return 0
  }
 
- $registeredOk = $false
- $unsafeToReboot = $false
- $lastBcdErr = ""
-
- # 1) Prefer verified native motherboard USB NVRAM entry (carries full PciRoot/USB hardware path -> initializes USB even with Fast Boot!)
- if ($preferredNative) {
-  $seqCheck = Set-VerifiedBootSequence $preferredNative.Identifier
-  if ($seqCheck.Success) {
-   $registeredOk = $true
-  } else {
-   $lastBcdErr = $seqCheck.Error
-   $unsafeToReboot = [bool]$seqCheck.UnsafeToReboot
-  }
- }
-
- # 2) Register a firmware application through BcdStore when it is available.
- if (-not $registeredOk -and -not $unsafeToReboot -and $targetUsb.CanDirectEfiBoot) {
-  $dSet = Invoke-DirectUsbEfiBootSetup $targetUsb $allowNonFatFb
-  if ($dSet.Success) {
-   $registeredOk = $true
-  } else {
-   $lastBcdErr = $dSet.Error
-   $unsafeToReboot = [bool]$dSet.UnsafeToReboot
-  }
- }
-
- # 3) Reuse verified firmware entries with BCDEdit alone if creation failed.
- foreach ($candidate in $otherMatches) {
-  if ($registeredOk -or $unsafeToReboot) { break }
-  $seqCheck2 = Set-VerifiedBootSequence $candidate.Identifier
-  $registeredOk = $seqCheck2.Success
-  $unsafeToReboot = [bool]$seqCheck2.UnsafeToReboot
-  if (-not $lastBcdErr -or $unsafeToReboot) { $lastBcdErr = $seqCheck2.Error }
- }
-
- # 4) Only a USB with a verified GPT/FAT EFI target can use raw firmware variables.
- if (-not $registeredOk -and -not $unsafeToReboot -and $targetUsb.CanDirectEfiBoot) {
-  $uefiResult = Invoke-UefiVariableUsbBootSetup $targetUsb
-  if ($uefiResult) {
-   $registeredOk = $uefiResult.Success
-   $unsafeToReboot = $uefiResult.UnsafeToReboot
-   if ($uefiResult.Error) { $lastBcdErr = ($lastBcdErr + "; " + $uefiResult.Error).TrimStart(';', ' ') }
-  }
- }
-
- if (-not $registeredOk) {
-  $failDetail = [string]::Format((U "\uAC10\uC9C0 \uC0AC\uC720 : UEFI NVRAM \uC77C\uD68C\uC131 \uBD80\uD305 \uB4F1\uB85D \uAC80\uC99D\uC5D0 \uC2E4\uD328\uD588\uC2B5\uB2C8\uB2E4: {0}"), $(if ($lastBcdErr) { $lastBcdErr } else { "bcdedit error" }))
-  if ($unsafeToReboot) {
+ $direct = Invoke-OneClickDirectUsbBoot $sysInfo $decision -Reboot
+ if (-not $direct.Registered) {
+  $failDetail = [string]::Format((U "\uAC10\uC9C0 \uC0AC\uC720 : UEFI NVRAM \uC77C\uD68C\uC131 \uBD80\uD305 \uB4F1\uB85D \uAC80\uC99D\uC5D0 \uC2E4\uD328\uD588\uC2B5\uB2C8\uB2E4: {0}"), $(if ($direct.Error) { $direct.Error } else { "bcdedit error" }))
+  if ($direct.UnsafeToReboot) {
    Write-Host $failDetail -ForegroundColor Red
    Wait-ExitPauseIfNeeded $opts
    return 1
@@ -4614,7 +4673,7 @@ function Invoke-DirectBootSilentOrFallback($sysInfo, $decision, $opts) {
    $opts)
  }
 
- $rb = Invoke-SafeRebootCore "/r /f /t 0"
+ $rb = $direct.RebootResult
  if ($rb.Success) { return 0 }
 
  Write-Host ((U "[\uC624\uB958]") + " " + [string]::Format((U "\uC7AC\uBD80\uD305 \uBA85\uB839 \uC2E4\uD589\uC5D0 \uC2E4\uD328\uD588\uC2B5\uB2C8\uB2E4 (ExitCode={0})"), $rb.ExitCode)) -ForegroundColor Red
@@ -4625,10 +4684,12 @@ function Invoke-DirectBootSilentOrFallback($sysInfo, $decision, $opts) {
 
 function Show-CliHelp {
  Write-Host ("OneClick USB Booting Helper v" + $script:ToolVersion + " (" + $script:BuildDate + ")") -ForegroundColor Cyan
- Write-Host "Usage: OneClick_USB_Boot.bat [--status] [--dry-run] [--delay <sec>] [--no-pause] [--help]" -ForegroundColor Gray
+ Write-Host "Usage: OneClick_USB_Boot.bat [--status] [--dry-run] [--json] [--target-disk <number>] [--delay <sec>] [--no-pause] [--help]" -ForegroundColor Gray
  Write-Host "  (no args)   Execute automatic USB boot rules (1~4)"
  Write-Host "  --status    Show detected system, BIOS, USB, and rule evaluation without rebooting"
  Write-Host "  --dry-run   Simulate full execution without modifying NVRAM or rebooting"
+ Write-Host "  --json      Print a UTF-8 JSON result for --status or --dry-run"
+ Write-Host "  --target-disk N  Evaluate only the specified USB disk number"
  Write-Host "  --delay N   Set countdown seconds (0..60, default: 7) before Advanced Boot / BIOS Setup"
  Write-Host "  --no-pause  Never wait for keypress before exiting"
 }
@@ -4658,16 +4719,23 @@ function Show-CliStatus($snap) {
 }
 
 function Start-OneClickUsbMain {
- $rawArgs = @($env:SELF_ARG1, $env:SELF_ARG2, $env:SELF_ARG3, $env:SELF_ARG4)
+ try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch {}
+ $rawArgs = @(if ($env:ONECLICK_ARG_COUNT) {
+  for ($i = 1; $i -le [int]$env:ONECLICK_ARG_COUNT; $i++) { [Environment]::GetEnvironmentVariable("SELF_ARG$i") }
+ } else { $env:SELF_ARG1; $env:SELF_ARG2; $env:SELF_ARG3; $env:SELF_ARG4 })
  $opts = Parse-CliOptions $rawArgs
 
  try {
-  if ($opts.Help) {
+  if ($opts.Help -and -not $opts.Json) {
    Show-CliHelp
    exit 0
   }
 
   if ($opts.UnknownArg) {
+   if ($opts.Json) {
+    ConvertTo-Json -Compress -InputObject @{ ApiVersion = $script:OneClickUsbEngineApiVersion; Error = "INVALID_ARGUMENT"; Argument = $opts.UnknownArg }
+    exit 1
+   }
    Write-Host ((U "[\uC624\uB958]") + " " + [string]::Format((U "\uC54C \uC218 \uC5C6\uB294 \uC2E4\uD589 \uC635\uC158\uC785\uB2C8\uB2E4: {0}"), $opts.UnknownArg)) -ForegroundColor Red
    Show-CliHelp
    Wait-ExitPauseIfNeeded $opts
@@ -4680,7 +4748,18 @@ function Start-OneClickUsbMain {
    exit 1
   }
 
-  $snap = Get-UsbBootFullSnapshot (-not ($opts.Status -or $opts.DryRun))
+  $snap = Get-UsbBootFullSnapshot (-not ($opts.Status -or $opts.DryRun)) $opts.TargetDisk
+  if ($opts.Json) {
+   $jsonResult = [ordered]@{
+    EngineVersion = $script:ToolVersion
+    ApiVersion = $script:OneClickUsbEngineApiVersion
+    Mode = if ($opts.Status) { "status" } else { "dry-run" }
+    Snapshot = $snap
+   }
+   ConvertTo-Json -InputObject $jsonResult -Depth 10 -Compress
+   if (-not $opts.Status -and $snap.Decision.Rule -eq 1) { exit 1 }
+   exit 0
+  }
   if ($opts.Status) {
    Show-CliStatus $snap
    exit 0
@@ -4708,6 +4787,10 @@ function Start-OneClickUsbMain {
    }
   }
  } catch {
+  if ($opts.Json) {
+   ConvertTo-Json -Compress -InputObject @{ ApiVersion = $script:OneClickUsbEngineApiVersion; Error = $_.Exception.Message }
+   exit 1
+  }
   Write-Host ((U "[\uC624\uB958]") + " " + $_.Exception.Message) -ForegroundColor Red
   Wait-ExitPauseIfNeeded $opts
   exit 1
