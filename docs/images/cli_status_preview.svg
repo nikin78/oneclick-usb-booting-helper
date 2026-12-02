@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 420" width="1100" height="420" role="img" aria-labelledby="title description">
+  <title id="title">OneClick USB Boot --status 예시</title>
+  <desc id="description">예시 PC에서 Ventoy MBR USB를 감지했습니다. Rule 2로 직접 부팅하며 BCD와 UEFI Variable MBR 경로를 표시합니다.</desc>
+  <defs>
+    <clipPath id="window">
+      <rect x="1" y="1" width="1098" height="418" rx="12"/>
+    </clipPath>
+  </defs>
+  <g clip-path="url(#window)">
+    <rect width="1100" height="420" fill="#101722"/>
+    <path d="M0 0h1100v47H0z" fill="#1b2534"/>
+    <path d="M0 47h1100" stroke="#2d3b4f"/>
+    <text x="24" y="30" fill="#c7d4e5" font-family="system-ui, sans-serif" font-size="15" font-weight="600">Windows PowerShell</text>
+    <g fill="none" stroke="#8c9bb1" stroke-width="1.4">
+      <path d="M1003 25h10"/>
+      <rect x="1032" y="20" width="10" height="9" rx="1"/>
+      <path d="m1062 20 10 9m0-9-10 9"/>
+    </g>
+    <g font-family="Consolas, 'Liberation Mono', 'Malgun Gothic', monospace" font-size="16" fill="#e3eaf4" style="white-space: pre">
+      <text x="28" y="88"><tspan fill="#94a4bc">PS C:\Tools&gt; </tspan>.\OneClick_USB_Boot.bat --status</text>
+      <text x="28" y="132" fill="#81d9f7">=== OneClick USB Boot Status (v1.1.0) ===</text>
+      <text x="28" y="170"><tspan fill="#9badc5">System      : </tspan>[Dell] Sample PC (BIOS: F2 / BootMenu: F12)</text>
+      <text x="28" y="199"><tspan fill="#9badc5">Boot Mode   : </tspan>UEFI (CrossConfirmed) | AdvBootMenu=True</text>
+      <text x="28" y="228"><tspan fill="#9badc5">Secure Boot : </tspan>On (CrossConfirmed) | USB Boot=Enabled | FastBootWarn=False</text>
+      <text x="28" y="257"><tspan fill="#9badc5">USB Disk 2  : </tspan>USB Flash Drive (Ventoy) [28.7 GB] | Bootable=True | UEFI=True | <tspan fill="#81d9f7">Profile=Ventoy/MBR</tspan></text>
+      <text x="162" y="286">MultiBoot=False | Arrival=부팅 후 연결 | Parts=E:(exFAT), Hidden-FAT16(Partition 2)</text>
+      <text x="28" y="340"><tspan fill="#9badc5">Decision    : </tspan><tspan fill="#8fe3b3">Rule 2 -&gt; DIRECT_USB_BOOT (READY_SINGLE_USB)</tspan></text>
+      <text x="28" y="371"><tspan fill="#9badc5">Direct Path : </tspan>BCD -&gt; UEFI Variable MBR</text>
+    </g>
+  </g>
+  <rect x="1" y="1" width="1098" height="418" rx="12" fill="none" stroke="#2d3b4f"/>
+</svg>
