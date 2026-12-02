@@ -4818,9 +4818,9 @@ function Invoke-OneClickDirectUsbBoot($sysInfo, $decision, [switch]$Reboot) {
 # Module 05: Command-line entry point and interactive reboot prompts
 # ==============================================================================
 
-$script:ToolVersion = "1.1.0"
+$script:ToolVersion = "1.2.0"
 $script:BuildDate = "2026-12-02"
-$script:BuildCommit = "fd7e2fe"
+$script:BuildCommit = "20fba1c"
 
 function Parse-CliOptions([array]$rawArgs) {
  $opts = [PSCustomObject]@{

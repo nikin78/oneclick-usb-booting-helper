@@ -39,6 +39,7 @@ scratch/
 build/
 dist/
 out/
+/SHA256SUMS.txt
 
 # ==============================================================
 # Field diagnostics output (may contain PC names, SIDs, serials)

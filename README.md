@@ -62,7 +62,7 @@ Get-FileHash .\OneClick_USB_Boot.bat -Algorithm SHA256
 
 ## 엔진 연동과 빌드
 
-`engine-manifest.json`의 `modules`를 순서대로 dot-source하면 API 1.0을 로드할 수 있습니다. [엔진 매니페스트](engine-manifest.json) · [asan-sid-change-auxiliary-tool](https://github.com/nikin78/asan-sid-change-auxiliary-tool)
+엔진 1.2.0(API 1.0)은 `engine-manifest.json`의 `modules`를 순서대로 dot-source하면 로드됩니다. [엔진 매니페스트](engine-manifest.json) · [asan-sid-change-auxiliary-tool](https://github.com/nikin78/asan-sid-change-auxiliary-tool)
 
 진단은 `Get-UsbBootFullSnapshot $false`로 호출합니다. `Invoke-OneClickDirectUsbBoot`는 시스템 정보와 Rule 2 판정을 받아 일회성 부팅을 예약합니다. `-Reboot`를 지정하면 등록 검증 후 재부팅합니다.
 
