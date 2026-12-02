@@ -6,11 +6,15 @@ setlocal DisableDelayedExpansion
 set "SELF_PATH=%~f0"
 set "ONECLICK_ARG_COUNT=0"
 set "ONECLICK_JSON="
+set "ONECLICK_DIAGNOSTIC="
+set "ONECLICK_NO_PAUSE="
 :COLLECT_ARGS
 if "%~1"=="" goto :ARGS_READY
 set /a ONECLICK_ARG_COUNT+=1 >nul
 set "SELF_ARG%ONECLICK_ARG_COUNT%=%~1"
 if /i "%~1"=="--json" set "ONECLICK_JSON=1"
+for %%A in (--status /status -s --dry-run /dry-run --dryrun /dryrun -n) do if /i "%~1"=="%%A" set "ONECLICK_DIAGNOSTIC=1"
+for %%A in (--no-pause /no-pause --nopause /nopause) do if /i "%~1"=="%%A" set "ONECLICK_NO_PAUSE=1"
 shift
 goto :COLLECT_ARGS
 
@@ -18,6 +22,7 @@ goto :COLLECT_ARGS
 cd /d "%SystemRoot%\System32"
 
 if defined ONECLICK_JSON goto :RUN_ELEVATED
+if defined ONECLICK_DIAGNOSTIC if defined ONECLICK_NO_PAUSE goto :RUN_ELEVATED
 if /i "%SystemDrive%"=="X:" goto :RUN_ELEVATED
 if /i "%SELF_ARG1%"=="--help" goto :RUN_ELEVATED
 if /i "%SELF_ARG1%"=="/help" goto :RUN_ELEVATED

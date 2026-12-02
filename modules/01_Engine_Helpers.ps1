@@ -161,8 +161,8 @@ function Get-NativeSystemDirectory {
  return (Join-Path $env:SystemRoot $directory)
 }
 
-# Run native console commands (bcdedit, diskpart, mountvol, shutdown) safely with OEM decoding & timeout
-function Invoke-NativeOem([string]$fileName, [string]$arguments = "", [string]$stdinText = $null, [int]$timeoutMs = 30000) {
+# Run native commands with a timeout and default to OEM decoding.
+function Invoke-NativeOem([string]$fileName, [string]$arguments = "", [string]$stdinText = $null, [int]$timeoutMs = 30000, [Text.Encoding]$stdoutEncoding = $null) {
  $oemEnc = Get-SystemOemEncoding
  $prevOutEnc = $null
  $changedEnc = $false
@@ -188,7 +188,7 @@ function Invoke-NativeOem([string]$fileName, [string]$arguments = "", [string]$s
  $psi.CreateNoWindow = $true
  $psi.RedirectStandardOutput = $true
  $psi.RedirectStandardError = $true
- $psi.StandardOutputEncoding = $oemEnc
+ $psi.StandardOutputEncoding = if ($stdoutEncoding) { $stdoutEncoding } else { $oemEnc }
  $psi.StandardErrorEncoding = $oemEnc
  if ($null -ne $stdinText) { $psi.RedirectStandardInput = $true }
 

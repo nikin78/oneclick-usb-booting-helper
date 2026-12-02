@@ -248,7 +248,7 @@ function Show-CliHelp {
  Write-Host "  --json      Print a UTF-8 JSON result for --status or --dry-run"
  Write-Host "  --target-disk N  Evaluate only the specified USB disk number"
  Write-Host "  --delay N   Set countdown seconds (0..60, default: 7) before Advanced Boot / BIOS Setup"
- Write-Host "  --no-pause  Never wait for keypress before exiting"
+ Write-Host "  --no-pause  Skip exit pause and automatic elevation in diagnostic modes"
 }
 
 function Show-CliStatus($snap) {

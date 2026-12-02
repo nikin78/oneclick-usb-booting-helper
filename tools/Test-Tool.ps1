@@ -1571,18 +1571,26 @@ Assert-Eq $engineLoaderRun.ExitCode 0 "Engine modules load in a fresh process wi
 Assert-Eq $engineLoaderRun.StdOut.Trim() "1.0/17" "Engine API version and all 17 public functions are available"
 Assert-Eq $manifest.engineVersion (Get-Content -LiteralPath (Join-Path $repoRoot "VERSION") -Raw).Trim() "Engine manifest matches the distribution version"
 
+$cliEncoding = [Text.UTF8Encoding]::new($false, $true)
 $statusCommand = '/d /c ""' + $batPath + '" --status --json --target-disk 2147483647 --no-pause --delay 0"'
-$statusRun = Invoke-NativeOem "cmd.exe" $statusCommand
+$statusRun = Invoke-NativeOem "cmd.exe" $statusCommand -stdoutEncoding $cliEncoding
 $statusJson = ConvertFrom-Json -InputObject $statusRun.StdOut
 Assert-Eq $statusRun.ExitCode 0 "--status --json exits successfully with a missing target"
 Assert-Eq $statusJson.ApiVersion $manifest.apiVersion "--status --json returns one JSON document with the API version"
 Assert-Eq $statusJson.Snapshot.TargetDisk 2147483647 "The batch wrapper forwards target-disk with more than four arguments"
 Assert-Eq $statusJson.Snapshot.Decision.ReasonCode "TARGET_USB_NOT_FOUND" "Target selection never falls back to another USB"
 
-$dryRun = Invoke-NativeOem "cmd.exe" ('/d /c ""' + $batPath + '" --dry-run --json --target-disk 2147483647"')
+$dryRun = Invoke-NativeOem "cmd.exe" ('/d /c ""' + $batPath + '" --dry-run --json --target-disk 2147483647"') -stdoutEncoding $cliEncoding
 $dryJson = ConvertFrom-Json -InputObject $dryRun.StdOut
 Assert-Eq $dryRun.ExitCode 1 "--dry-run --json retains the Rule 1 exit code"
 Assert-Eq $dryJson.Mode "dry-run" "--dry-run --json returns a JSON result even on Rule 1"
+
+$textStatus = Invoke-NativeOem "cmd.exe" ('/d /c ""' + $batPath + '" --status --target-disk 2147483647 --no-pause"') -stdoutEncoding $cliEncoding
+Assert-Eq $textStatus.ExitCode 0 "--status --no-pause exits successfully with a missing target"
+Assert-True ($textStatus.StdOut -match 'Rule 1 -> WARN_NO_USB \(TARGET_USB_NOT_FOUND\)') "--status --no-pause prints the diagnostic result in the caller"
+$textDryRun = Invoke-NativeOem "cmd.exe" ('/d /c ""' + $batPath + '" --dry-run --target-disk 2147483647 --no-pause"') -stdoutEncoding $cliEncoding
+Assert-Eq $textDryRun.ExitCode 1 "--dry-run --no-pause retains the Rule 1 exit code"
+Assert-True ($textDryRun.StdOut -match 'Disk 2147483647 is not a detected USB disk\.') "--dry-run --no-pause prints the missing target in the caller"
 
 $pipeScript = '[Console]::Out.Write(("a" * 131072)); [Console]::Error.Write(("b" * 131072)); [Console]::Out.Write([Console]::In.ReadToEnd().Length)'
 $pipeArgs = "-NoProfile -EncodedCommand " + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($pipeScript))

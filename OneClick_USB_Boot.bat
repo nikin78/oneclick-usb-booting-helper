@@ -6,11 +6,15 @@ setlocal DisableDelayedExpansion
 set "SELF_PATH=%~f0"
 set "ONECLICK_ARG_COUNT=0"
 set "ONECLICK_JSON="
+set "ONECLICK_DIAGNOSTIC="
+set "ONECLICK_NO_PAUSE="
 :COLLECT_ARGS
 if "%~1"=="" goto :ARGS_READY
 set /a ONECLICK_ARG_COUNT+=1 >nul
 set "SELF_ARG%ONECLICK_ARG_COUNT%=%~1"
 if /i "%~1"=="--json" set "ONECLICK_JSON=1"
+for %%A in (--status /status -s --dry-run /dry-run --dryrun /dryrun -n) do if /i "%~1"=="%%A" set "ONECLICK_DIAGNOSTIC=1"
+for %%A in (--no-pause /no-pause --nopause /nopause) do if /i "%~1"=="%%A" set "ONECLICK_NO_PAUSE=1"
 shift
 goto :COLLECT_ARGS
 
@@ -18,6 +22,7 @@ goto :COLLECT_ARGS
 cd /d "%SystemRoot%\System32"
 
 if defined ONECLICK_JSON goto :RUN_ELEVATED
+if defined ONECLICK_DIAGNOSTIC if defined ONECLICK_NO_PAUSE goto :RUN_ELEVATED
 if /i "%SystemDrive%"=="X:" goto :RUN_ELEVATED
 if /i "%SELF_ARG1%"=="--help" goto :RUN_ELEVATED
 if /i "%SELF_ARG1%"=="/help" goto :RUN_ELEVATED
@@ -198,8 +203,8 @@ function Get-NativeSystemDirectory {
  return (Join-Path $env:SystemRoot $directory)
 }
 
-# Run native console commands (bcdedit, diskpart, mountvol, shutdown) safely with OEM decoding & timeout
-function Invoke-NativeOem([string]$fileName, [string]$arguments = "", [string]$stdinText = $null, [int]$timeoutMs = 30000) {
+# Run native commands with a timeout and default to OEM decoding.
+function Invoke-NativeOem([string]$fileName, [string]$arguments = "", [string]$stdinText = $null, [int]$timeoutMs = 30000, [Text.Encoding]$stdoutEncoding = $null) {
  $oemEnc = Get-SystemOemEncoding
  $prevOutEnc = $null
  $changedEnc = $false
@@ -225,7 +230,7 @@ function Invoke-NativeOem([string]$fileName, [string]$arguments = "", [string]$s
  $psi.CreateNoWindow = $true
  $psi.RedirectStandardOutput = $true
  $psi.RedirectStandardError = $true
- $psi.StandardOutputEncoding = $oemEnc
+ $psi.StandardOutputEncoding = if ($stdoutEncoding) { $stdoutEncoding } else { $oemEnc }
  $psi.StandardErrorEncoding = $oemEnc
  if ($null -ne $stdinText) { $psi.RedirectStandardInput = $true }
 
@@ -4815,7 +4820,7 @@ function Invoke-OneClickDirectUsbBoot($sysInfo, $decision, [switch]$Reboot) {
 
 $script:ToolVersion = "1.1.0"
 $script:BuildDate = "2026-12-02"
-$script:BuildCommit = "68a99f1"
+$script:BuildCommit = "fd7e2fe"
 
 function Parse-CliOptions([array]$rawArgs) {
  $opts = [PSCustomObject]@{
@@ -5059,7 +5064,7 @@ function Show-CliHelp {
  Write-Host "  --json      Print a UTF-8 JSON result for --status or --dry-run"
  Write-Host "  --target-disk N  Evaluate only the specified USB disk number"
  Write-Host "  --delay N   Set countdown seconds (0..60, default: 7) before Advanced Boot / BIOS Setup"
- Write-Host "  --no-pause  Never wait for keypress before exiting"
+ Write-Host "  --no-pause  Skip exit pause and automatic elevation in diagnostic modes"
 }
 
 function Show-CliStatus($snap) {
