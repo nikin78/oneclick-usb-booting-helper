@@ -1,0 +1,30 @@
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.0.31903.59
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "OneClickUsbBoot.Core", "src\OneClickUsbBoot.Core\OneClickUsbBoot.Core.csproj", "{8A6C7311-552A-4D58-9E2E-3715808E9001}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "OneClickUsbBoot.App", "src\OneClickUsbBoot.App\OneClickUsbBoot.App.csproj", "{8A6C7311-552A-4D58-9E2E-3715808E9002}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "OneClickUsbBoot.Tests", "tests\OneClickUsbBoot.Tests\OneClickUsbBoot.Tests.csproj", "{8A6C7311-552A-4D58-9E2E-3715808E9003}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|AnyCPU = Debug|AnyCPU
+		Release|AnyCPU = Release|AnyCPU
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{8A6C7311-552A-4D58-9E2E-3715808E9001}.Debug|AnyCPU.ActiveCfg = Debug|AnyCPU
+		{8A6C7311-552A-4D58-9E2E-3715808E9001}.Debug|AnyCPU.Build.0 = Debug|AnyCPU
+		{8A6C7311-552A-4D58-9E2E-3715808E9001}.Release|AnyCPU.ActiveCfg = Release|AnyCPU
+		{8A6C7311-552A-4D58-9E2E-3715808E9001}.Release|AnyCPU.Build.0 = Release|AnyCPU
+		{8A6C7311-552A-4D58-9E2E-3715808E9002}.Debug|AnyCPU.ActiveCfg = Debug|AnyCPU
+		{8A6C7311-552A-4D58-9E2E-3715808E9002}.Debug|AnyCPU.Build.0 = Debug|AnyCPU
+		{8A6C7311-552A-4D58-9E2E-3715808E9002}.Release|AnyCPU.ActiveCfg = Release|AnyCPU
+		{8A6C7311-552A-4D58-9E2E-3715808E9002}.Release|AnyCPU.Build.0 = Release|AnyCPU
+		{8A6C7311-552A-4D58-9E2E-3715808E9003}.Debug|AnyCPU.ActiveCfg = Debug|AnyCPU
+		{8A6C7311-552A-4D58-9E2E-3715808E9003}.Debug|AnyCPU.Build.0 = Debug|AnyCPU
+		{8A6C7311-552A-4D58-9E2E-3715808E9003}.Release|AnyCPU.ActiveCfg = Release|AnyCPU
+		{8A6C7311-552A-4D58-9E2E-3715808E9003}.Release|AnyCPU.Build.0 = Release|AnyCPU
+	EndGlobalSection
+EndGlobal

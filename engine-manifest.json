@@ -1,29 +1,44 @@
 {
-    "engineVersion":  "1.2.0",
-    "apiVersion":  "1.0",
-    "modules":  [
-                    "modules/01_Engine_Helpers.ps1",
-                    "modules/02_Disk_And_Usb_Classifier.ps1",
-                    "modules/03_Vendor_Bios_Diagnostics.ps1",
-                    "modules/04_Usb_Boot_Engine.ps1"
-                ],
-    "publicFunctions":  [
-                            "Get-DiskInventory",
-                            "Get-ClassifiedDisks",
-                            "Get-DiskPartitionsNormalized",
-                            "Invoke-WithEspMount",
-                            "Test-SiblingPartitionsForWinPE",
-                            "Get-SystemInfo",
-                            "Get-BootModeDiagnostics",
-                            "Test-IsUefiBoot",
-                            "Get-BiosDiagnostics",
-                            "Get-PhysicalUsbInfo",
-                            "Find-MatchedUsbNvramEntries",
-                            "Select-PreferredNativeNvramEntry",
-                            "Invoke-DirectUsbEfiBootSetup",
-                            "Invoke-UefiVariableUsbBootSetup",
-                            "Invoke-OneClickDirectUsbBoot",
-                            "Resolve-UsbBootDecision",
-                            "Get-UsbBootFullSnapshot"
-                        ]
+    "engineVersion": "2.0.0",
+    "apiVersion": "2.0",
+    "targetFramework": "net48",
+    "language": "csharp",
+    "rootNamespace": "OneClickUsbBoot.Core",
+    "coreProject": "src/OneClickUsbBoot.Core/OneClickUsbBoot.Core.csproj",
+    "appProject": "src/OneClickUsbBoot.App/OneClickUsbBoot.App.csproj",
+    "testProject": "tests/OneClickUsbBoot.Tests/OneClickUsbBoot.Tests.csproj",
+    "compileIncludeGlob": "src/OneClickUsbBoot.Core/**/*.cs",
+    "bclReferences": [
+        "System",
+        "System.Core",
+        "System.Management",
+        "System.Web.Extensions"
+    ],
+    "sourceFiles": [
+        "src/OneClickUsbBoot.Core/Models/DiskModels.cs",
+        "src/OneClickUsbBoot.Core/Models/BiosModels.cs",
+        "src/OneClickUsbBoot.Core/Models/UsbBootModels.cs",
+        "src/OneClickUsbBoot.Core/Models/DecisionModels.cs",
+        "src/OneClickUsbBoot.Core/Native/Win32Storage.cs",
+        "src/OneClickUsbBoot.Core/Native/Win32Firmware.cs",
+        "src/OneClickUsbBoot.Core/Native/Win32Smbios.cs",
+        "src/OneClickUsbBoot.Core/Native/RawFatReader.cs",
+        "src/OneClickUsbBoot.Core/Services/DiskInventoryService.cs",
+        "src/OneClickUsbBoot.Core/Services/UsbClassifierService.cs",
+        "src/OneClickUsbBoot.Core/Services/VendorBiosService.cs",
+        "src/OneClickUsbBoot.Core/Services/UefiBootService.cs",
+        "src/OneClickUsbBoot.Core/Services/RamdiskBootService.cs",
+        "src/OneClickUsbBoot.Core/Services/UsbBootDecisionEngine.cs",
+        "src/OneClickUsbBoot.Core/Services/OneClickBootFacade.cs"
+    ],
+    "publicEntryPoints": [
+        "OneClickUsbBoot.Core.Services.OneClickBootFacade",
+        "OneClickUsbBoot.Core.Services.DiskInventoryService",
+        "OneClickUsbBoot.Core.Services.UsbClassifierService",
+        "OneClickUsbBoot.Core.Services.VendorBiosService",
+        "OneClickUsbBoot.Core.Services.UsbBootDecisionEngine",
+        "OneClickUsbBoot.Core.Services.UefiBootService",
+        "OneClickUsbBoot.Core.Services.RamdiskBootService",
+        "OneClickUsbBoot.Core.Native.RawFatReader"
+    ]
 }

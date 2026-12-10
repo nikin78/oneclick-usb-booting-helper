@@ -39,6 +39,11 @@ scratch/
 build/
 dist/
 out/
+[Bb]in/
+[Oo]bj/
+.vs/
+*.user
+*.suo
 /SHA256SUMS.txt
 
 # ==============================================================
