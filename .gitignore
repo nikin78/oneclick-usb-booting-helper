@@ -33,8 +33,7 @@ temp/
 scratch/
 
 # ==============================================================
-# Build output (single .bat is generated from modules/ by the build script)
-# Keep the deployable .bat in the repo; only ignore throwaway build folders.
+# Build output (Release exe and checksum are generated under dist/).
 # ==============================================================
 build/
 dist/

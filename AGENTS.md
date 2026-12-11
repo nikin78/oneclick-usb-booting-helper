@@ -1,25 +1,31 @@
 # AGENTS.md — OneClick USB Booting Helper
 
 ## 1. 언어 및 작업 원칙
+
 - 모든 설명, 보고, 계획은 **한국어**로 작성한다.
 - 사용자가 명시적으로 요청한 범위 외의 정상 동작 코드는 임의로 리팩토링하거나 삭제하지 않는다.
-- 수정 전 반드시 대상 모듈과 영향 범위를 먼저 분석·보고하고 승인 후 패치한다.
+- 수정 전 대상 모듈과 영향 범위를 분석·보고한다. 사용자가 수정 범위와 자율 진행을 승인한 작업은 범위 내에서 진행한다.
 
-## 2. 실행 환경 및 호환성 제약
-- **대상 환경:** 서울아산병원 오프라인·망분리 Windows 10 / Windows 11 PC (골든 이미지 복제 환경 포함 — WMI 손상 가능성 항상 고려)
-- **런타임:** 외부 런타임·모듈 설치 없는 기본 **Batch + PowerShell 5.1** 호환 유지
-- **단일 배포 파일:** 소스 수정은 반드시 `modules/*`에서 진행하고, `OneClick_USB_Boot.bat`은 `tools/Build-Tool.ps1`로 재생성한다.
+## 2. 실행 환경 및 구조
 
-## 3. 포맷·인코딩·정적 분석 규칙
-- `.editorconfig` 및 `.vscode/settings.json` 준수: 줄바꿈 `CRLF`, 모듈 내 1-space 들여쓰기 보존, 순수 ASCII 요구 파일(`.bat`, `tools/Test-Tool.ps1`) 인코딩 깨짐 금지.
-- 기존 PnP·디스크·UEFI 다중 파티션(숨김 FAT32/ESP 우선, VMD/VHDX 오분류 차단) 및 병원 기종별 BIOS 오탐 방지 로직을 훼손하지 않는다.
+- 대상은 서울아산병원 오프라인·망분리 Windows 10 / Windows 11 PC다. 골든 이미지 복제 환경의 WMI 손상 가능성을 고려한다.
+- 제품 코드는 C# **.NET Framework 4.8**이며, 빌드와 테스트 스크립트는 Windows PowerShell 5.1을 지원한다.
+- `src/OneClickUsbBoot.Core`에서 부팅 엔진을 관리하고 `src/OneClickUsbBoot.App`에서 CLI를 관리한다. `engine-manifest.json`의 `coreFiles`는 실제 Core 프로젝트와 동기화한다.
+- `tools/Build-Tool.ps1`로 Core 소스를 포함한 `dist/OneClick_USB_Boot_v{VERSION}.exe`와 `dist/SHA256SUMS.txt`를 생성한다. 실행에 필요한 외부 DLL은 0개다.
 
-## 4. 안전 및 필수 검증 절차
-- 개발 PC에서 실제 재부팅, NVRAM 수정, 디스크 파티션 변경 명령을 직접 실행하지 않는다 (`--status`, `--dry-run` 및 단위 테스트만 실행).
-- 코드 수정 후 반드시 아래 3가지를 통과해야 완료로 간주한다:
-  1. `powershell -NoProfile -ExecutionPolicy Bypass -File tools\Build-Tool.ps1`
-  2. `powershell -NoProfile -ExecutionPolicy Bypass -File tools\Test-Tool.ps1`
-  3. `PSScriptAnalyzerSettings.psd1` 기준 정적 분석 경고 0건 유지
+## 3. 포맷·인코딩·호환성
+
+- `.editorconfig`와 `.vscode/settings.json`에 따라 CRLF 줄바꿈을 사용하고 `tools/Test-Tool.ps1`은 ASCII로 유지한다.
+- PnP·디스크 분류, 숨김 FAT32/ESP 우선 처리, VMD/VHDX 오분류 방지 및 병원 기종별 BIOS 판별을 유지한다.
+
+## 4. 검증·배포·민감정보 감사
+
+- 개발 PC에서는 실제 재부팅, NVRAM·BCD 수정, `C:\_OneClickPE_Tmp` 쓰기, 디스크 파티션 변경을 실행하지 않는다. `--status`, `--dry-run`, `--json`, `--help`와 Mock 테스트로 검증한다.
+- Release 빌드에서 컴파일러 경고 0건을 확인한다. 전체 C# 단위 테스트와 CLI·JSON 테스트, PE 헤더 검사, 기동 시간 측정, 한글 이름의 읽기 전용 실행 파일 스모크(실행 폴더 쓰기 0바이트)를 통과한다.
+- `Invoke-ScriptAnalyzer -Path .\tools -Settings .\PSScriptAnalyzerSettings.psd1 -Severity Error,Warning` 결과 Error/Warning 0건을 확인한다.
+- 공개 저장소의 현재 `HEAD` 추적 파일, 이번 릴리스 변경분, `README.md`, `docs/images/*`, 새 릴리스 노트에서 실제 직원 실명, 실제 사내 IP, 실제 Machine SID, 외부 API 토큰이 **0건**인지 감사한다. 감사 중 만든 임시 스크립트는 사용 직후 삭제한다.
+- `v2.0.0` 이전의 `v1.*` 커밋·태그 이력에만 잔존하는 내용은 푸시 또는 릴리스 보류 사유에서 제외한다. 구 PowerShell 배포판은 `v1.2.0`에 보존한다.
+- `VERSION`, 앱 프로젝트, 어셈블리와 엔진 매니페스트의 버전을 동기화한다. `dist/`, `bin/`, `obj/`는 스테이징에서 제외하고 강제 푸시를 금지한다. 검증된 EXE와 체크섬을 정식 GitHub Release에 첨부한다.
 
 ## 5. 대상 PC 기종 · BIOS 매트릭스 (원본 자산 DB 요약 — 절대 이 범위 밖 임의 추측 금지)
 - **규모/OS:** 기존 대상 9,803대(Win10 7,453 / Win11 1,685 / Win7·XP·Server 극소수) + 신규 교체분 `C26...D8` 4,435대(Win11)

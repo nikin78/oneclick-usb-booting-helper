@@ -1,82 +1,57 @@
 # OneClick USB Booting Helper
 
-Windows에서 부팅 USB를 감지하고 다음 재부팅에 사용할 부팅 대상을 선택합니다.
+Windows에서 부팅 USB를 감지해 다음 재부팅에 사용할 대상을 선택합니다. Windows 10·11의 .NET Framework 4.8에서 단일 실행 파일로 동작합니다.
 
-[![최신 릴리스](https://img.shields.io/github/v/release/nikin78/oneclick-usb-booting-helper?label=release)](../../releases/latest)
-[![MIT License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
-![Windows 10/11 · PowerShell 5.1](https://img.shields.io/badge/Windows%2010%2F11-PowerShell%205.1-0078D4)
+## 사용법
 
-## 빠른 사용법
+1. `OneClick_USB_Boot_v2.0.0.exe`와 `SHA256SUMS.txt`를 내려받습니다. [최신 릴리스](../../releases/latest)
+2. 부팅 USB를 연결하고 작업 중인 파일을 저장합니다.
+3. 실행 파일을 더블클릭하고 관리자 권한을 승인합니다.
 
-1. 최신 `OneClick_USB_Boot.bat`을 내려받습니다. [Releases](../../releases/latest)
-2. 부팅할 USB를 연결합니다.
-3. 배치 파일을 더블클릭하고 관리자 권한을 승인합니다.
-
-![예시 PC의 Ventoy USB 감지 결과](docs/images/cli_status_preview.svg)
-
-```mermaid
-flowchart LR
-    A[USB 감지] --> B{유형 판별}
-    B -->|부팅 USB 없음| C[안내 후 종료]
-    B -->|단일 UEFI 부팅 대상| D[일회성 직접 부팅]
-    B -->|다중 USB 또는 독립 부트로더| E[Windows 고급 부팅]
-    B -->|Legacy 또는 펌웨어 제한| F[BIOS 셋업]
-    E -->|고급 부팅 사용 불가| F
-```
-
-## 지원 부팅 디스크
-
-| 유형 | 판별 및 동작 |
+| 규칙 | 동작 |
 | --- | --- |
-| Ventoy | MBR·GPT의 VTOYEFI로 직접 부팅. Secure Boot 환경에서는 서명된 shim, MOK 파일, 타사 UEFI CA 정책 확인 |
-| WinPE | PhoenixPE, HBCD_PE, ESD-USB. FAT32·ESP 우선 |
-| Rufus UEFI:NTFS | FAT shim과 NTFS·exFAT 페이로드. Secure Boot에서 shim과 드라이버 서명 확인 |
-| Linux Live·GRUB | Secure Boot에서 서명된 shim 우선 |
-| Windows To Go | Windows 부팅 관리자와 `winload.efi`가 있는 단일 OS 직접 부팅 |
-| 멀티부팅 | 별도 OS 부트로더, rEFInd, Clover, OpenCore, YUMI 등 감지 시 고급 부팅 |
-| Legacy MBR | UEFI 로더가 없으면 BIOS 셋업 안내 |
+| Rule 1 | 부팅 가능한 USB가 없으면 안내하고 종료 |
+| Rule 2 | 단일 USB의 일회성 부팅을 검증한 뒤 즉시 재부팅 |
+| Rule 3 | 여러 부팅 USB 또는 독립 부트로더를 감지하면 Windows 고급 부팅 메뉴로 진입 |
+| Rule 4 | 펌웨어 제한이 있으면 표준 WinPE RAMDISK를 시도하고, 적용할 수 없으면 BIOS 설정으로 진입 |
+
+**Ventoy**는 MBR·GPT의 숨김 VTOYEFI 파티션을 Raw FAT으로 읽고 직접 부팅합니다. Secure Boot 환경에서는 서명된 shim과 타사 UEFI CA 정책을 확인합니다.
+
+**표준 WinPE USB**의 `boot.wim`은 직접 부팅이 실패하거나 펌웨어 제한이 있을 때 시스템 드라이브의 RAMDISK 부팅에 사용할 수 있습니다. 일반 Windows에서 다시 실행하면 남은 RAMDISK BCD 항목과 임시 폴더를 정리합니다. Ventoy, 멀티부팅, Windows 설치 미디어는 RAMDISK 대상에서 제외합니다.
+
+![예시 PC에서 실행한 Ventoy 상태 진단](docs/images/cli_status_preview.svg)
 
 ## CLI 옵션
 
+```powershell
+.\OneClick_USB_Boot_v2.0.0.exe --status --json --no-pause
+.\OneClick_USB_Boot_v2.0.0.exe --dry-run --target-disk 2 --no-pause
+Get-FileHash .\OneClick_USB_Boot_v2.0.0.exe -Algorithm SHA256
+```
+
 | 옵션 | 동작 |
 | --- | --- |
-| `--status` | PC, BIOS, USB 유형 및 적용 규칙 표시 |
-| `--json` | `--status` 또는 `--dry-run` 결과를 UTF-8 JSON으로 출력 |
-| `--dry-run` | 예상 규칙과 경로 표시. 읽기 전용 |
-| `--target-disk <번호>` | 해당 USB 디스크만 평가 |
-| `--delay <초>` | 고급 부팅·BIOS 셋업 전 대기 시간 설정. 기본 `7`, 범위 `0~60` |
-| `--no-pause` | 종료 대기 생략. 진단 모드에서 관리자 권한 자동 요청 생략 |
-| `--help` | 옵션 도움말 표시 |
+| 인자 없음 | Rule 1~4 자동 실행 |
+| `--status` | 시스템, BIOS, USB와 부팅 판정 표시 |
+| `--dry-run` | 상태를 변경하지 않고 예정된 부팅 경로 표시 |
+| `--json` | `--status` 또는 `--dry-run`을 UTF-8 JSON으로 출력 |
+| `--target-disk N` | 지정한 USB 디스크만 평가 |
+| `--delay N` | 메뉴 진입 또는 Rule 4 RAMDISK 전 0~60초 대기. 기본 7초, Enter 즉시 실행, Esc 취소 |
+| `--no-pause` | 종료 대기 생략 및 진단 시 관리자 권한 자동 요청 생략 |
+| `--ramdisk` / `--no-ramdisk` | 표준 WinPE RAMDISK 우선 사용 / 자동 폴백 끄기 |
+| `--cleanup-ramdisk` | 남아 있는 RAMDISK BCD 항목과 임시 파일 정리 |
+| `--help` / `--version` | 도움말 / 버전 표시 |
 
-```cmd
-OneClick_USB_Boot.bat --status --json --target-disk 2
-```
+관리자 권한으로 실행한 터미널에서는 숨김 USB 파티션과 펌웨어 항목까지 진단할 수 있습니다. 제보에 진단 출력을 첨부할 때는 PC 이름과 장치 식별 정보를 가려 주세요. [GitHub Issues](../../issues)
 
-## 요구 환경 및 무결성
+## 엔진 연동 및 빌드
 
-Windows 10·11, 기본 Windows PowerShell 5.1. 전체 펌웨어 진단과 직접 부팅은 관리자 권한이 필요합니다.
-
-```powershell
-Get-FileHash .\OneClick_USB_Boot.bat -Algorithm SHA256
-```
-
-## 엔진 연동과 빌드
-
-엔진 1.2.0(API 1.0)은 `engine-manifest.json`의 `modules`를 순서대로 dot-source하면 로드됩니다. [엔진 매니페스트](engine-manifest.json) · [asan-sid-change-auxiliary-tool](https://github.com/nikin78/asan-sid-change-auxiliary-tool)
-
-진단은 `Get-UsbBootFullSnapshot $false`로 호출합니다. `Invoke-OneClickDirectUsbBoot`는 시스템 정보와 Rule 2 판정을 받아 일회성 부팅을 예약합니다. `-Reboot`를 지정하면 등록 검증 후 재부팅합니다.
+.NET Framework 4.8용 Core 2.0.0(API 2.0)의 소스는 `src/OneClickUsbBoot.Core`에 있습니다. `engine-manifest.json`의 `coreFiles`는 저장소 루트 기준 경로입니다. 읽기 전용 진단은 `OneClickBootFacade.CaptureSnapshot`에 `StatusOnly` 또는 `DryRun`을 지정합니다. [엔진 매니페스트](engine-manifest.json)
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\Build-Tool.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\Test-Tool.ps1
+Invoke-ScriptAnalyzer -Path .\tools -Settings .\PSScriptAnalyzerSettings.psd1 -Severity Error,Warning
 ```
 
-## 주의사항
-
-직접 부팅은 NVRAM에 일회성 부팅 대상을 예약한 뒤 재부팅합니다.
-실행 전에 작업 중인 파일을 저장하세요.
-소프트웨어는 보증 없이 있는 그대로 제공됩니다(AS-IS).
-
-오류를 제보할 때는 민감 정보를 가린 `--status` 출력을 첨부해 주세요. [GitHub Issues](../../issues)
-
-이 프로젝트는 MIT 라이선스로 배포합니다. [LICENSE](LICENSE)
+[MIT 라이선스](LICENSE)

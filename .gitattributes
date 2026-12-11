@@ -1,5 +1,4 @@
-# Keep Windows CRLF line endings for scripts on every PC (required by HANDOVER.md rule #1).
-# Without this, a PC with different Git settings could convert .bat to LF and break the CMD parser.
+# Keep CRLF line endings in Windows worktrees.
 * text=auto
 *.bat text eol=crlf
 *.cmd text eol=crlf
@@ -10,3 +9,5 @@
 *.sln text eol=crlf
 *.manifest text eol=crlf
 *.json text eol=crlf
+*.svg text eol=crlf
+VERSION text eol=crlf

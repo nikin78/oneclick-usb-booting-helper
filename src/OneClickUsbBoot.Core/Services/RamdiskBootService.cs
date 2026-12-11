@@ -301,7 +301,11 @@ namespace OneClickUsbBoot.Core.Services
                     enumOs = _processRunner.Run("bcdedit.exe", "/enum all", null, 30000, null);
                 }
 
-                if (enumOs.ExitCode == 0)
+                if (enumOs.ExitCode != 0)
+                {
+                    res.Errors.Add("Could not enumerate BCD entries: " + string.Join(" ", enumOs.Lines).Trim());
+                }
+                else
                 {
                     List<BcdEntry> entries = UsbClassifierService.ParseBcdEntries(enumOs.Lines);
                     for (int i = 0; i < entries.Count; i++)
@@ -329,9 +333,11 @@ namespace OneClickUsbBoot.Core.Services
             try
             {
                 string stageDir = GetStagingDirectoryPath();
-                if (_fs.DirectoryExists(stageDir))
+                if (res.Errors.Count == 0 && _fs.DirectoryExists(stageDir))
                 {
                     res.RemovedTempFolder = _fs.DeleteDirectorySafe(stageDir);
+                    if (!res.RemovedTempFolder)
+                        res.Errors.Add("Could not remove the RAMDISK staging directory: " + stageDir);
                 }
             }
             catch (Exception ex)

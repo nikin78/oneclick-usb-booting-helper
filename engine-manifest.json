@@ -2,6 +2,7 @@
     "engineVersion": "2.0.0",
     "apiVersion": "2.0",
     "targetFramework": "net48",
+    "coreRoot": "src/OneClickUsbBoot.Core",
     "language": "csharp",
     "rootNamespace": "OneClickUsbBoot.Core",
     "coreProject": "src/OneClickUsbBoot.Core/OneClickUsbBoot.Core.csproj",
@@ -15,6 +16,23 @@
         "System.Web.Extensions"
     ],
     "sourceFiles": [
+        "src/OneClickUsbBoot.Core/Models/DiskModels.cs",
+        "src/OneClickUsbBoot.Core/Models/BiosModels.cs",
+        "src/OneClickUsbBoot.Core/Models/UsbBootModels.cs",
+        "src/OneClickUsbBoot.Core/Models/DecisionModels.cs",
+        "src/OneClickUsbBoot.Core/Native/Win32Storage.cs",
+        "src/OneClickUsbBoot.Core/Native/Win32Firmware.cs",
+        "src/OneClickUsbBoot.Core/Native/Win32Smbios.cs",
+        "src/OneClickUsbBoot.Core/Native/RawFatReader.cs",
+        "src/OneClickUsbBoot.Core/Services/DiskInventoryService.cs",
+        "src/OneClickUsbBoot.Core/Services/UsbClassifierService.cs",
+        "src/OneClickUsbBoot.Core/Services/VendorBiosService.cs",
+        "src/OneClickUsbBoot.Core/Services/UefiBootService.cs",
+        "src/OneClickUsbBoot.Core/Services/RamdiskBootService.cs",
+        "src/OneClickUsbBoot.Core/Services/UsbBootDecisionEngine.cs",
+        "src/OneClickUsbBoot.Core/Services/OneClickBootFacade.cs"
+    ],
+    "coreFiles": [
         "src/OneClickUsbBoot.Core/Models/DiskModels.cs",
         "src/OneClickUsbBoot.Core/Models/BiosModels.cs",
         "src/OneClickUsbBoot.Core/Models/UsbBootModels.cs",

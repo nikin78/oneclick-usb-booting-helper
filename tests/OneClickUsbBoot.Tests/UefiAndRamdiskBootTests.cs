@@ -443,6 +443,14 @@ namespace OneClickUsbBoot.Tests
             Assert.Equal(staleRamGuid, winClean.RemovedBcdGuids[0], "Removed exact stale GUID");
             Assert.True(winClean.RemovedTempFolder, "Removed stale C:\\_OneClickPE_Tmp folder");
             Assert.False(fs.DirectoryExists(@"C:\_OneClickPE_Tmp"), "C:\\_OneClickPE_Tmp no longer exists");
+
+            fs.CreateDirectory(@"C:\_OneClickPE_Tmp");
+            proc.Calls.Clear();
+            proc.Handler = delegate { return MockProcessRunner.Fail(5, "Access denied"); };
+            RamdiskCleanupResult uncertain = ramSvc.CleanupStaleRamdiskArtifacts();
+            Assert.Equal(1, uncertain.Errors.Count, "Reports failure to enumerate BCD after fallback");
+            Assert.Equal(2, proc.Calls.Count, "Only BCD enumeration is attempted");
+            Assert.True(fs.DirectoryExists(@"C:\_OneClickPE_Tmp"), "Preserves staging when BCD cannot be verified");
         }
 
         [Fact]
